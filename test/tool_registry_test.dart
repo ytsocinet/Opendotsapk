@@ -6,11 +6,15 @@
 /// attempt to make that impossible to reintroduce.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+import 'package:webview_flutter_platform_interface/webview_flutter_platform_interface.dart';
 import 'package:clawzilla/core/utils/json_extract.dart';
 import 'package:clawzilla/data/services/browser_driver.dart';
 import 'package:clawzilla/data/services/connected_apps_store.dart';
@@ -593,7 +597,7 @@ void main() {
           reason: '$tool must run on a cloud turn',
         );
       }
-      expect(ToolRegistry.cloudTools.length, 23);
+      expect(ToolRegistry.cloudTools.length, 29);
     });
 
     test('analyze_image and unknown names do not', () {
@@ -1261,4 +1265,619 @@ void main() {
       });
     });
   });
+
+  group('browser agent tools (build #135, Piece B)', () {
+    const browserTools = [
+      'browser_navigate',
+      'browser_snapshot',
+      'browser_click',
+      'browser_fill',
+      'browser_scroll',
+      'browser_read_text',
+    ];
+
+    test('all six are defined with the right params', () {
+      for (final name in browserTools) {
+        final def = registry.tools[name]!;
+        expect(def.implemented, isTrue);
+        expect(
+          registry.toolsForModel.map((t) => t.name),
+          contains(name),
+        );
+      }
+      expect(registry.tools['browser_navigate']!.required, ['url']);
+      expect(registry.tools['browser_snapshot']!.required, isEmpty);
+      expect(registry.tools['browser_click']!.required, ['ref']);
+      expect(
+        registry.tools['browser_fill']!.required,
+        containsAll(['ref', 'text']),
+      );
+      expect(registry.tools['browser_scroll']!.required, ['direction']);
+      expect(registry.tools['browser_read_text']!.required, isEmpty);
+    });
+
+    test('all six default to Ask and are never silent', () {
+      for (final name in browserTools) {
+        expect(
+          ToolPermissionStore.defaultFor(name),
+          ToolPermission.ask,
+        );
+        expect(ToolPermissionStore.isSilent(name), isFalse);
+      }
+    });
+
+    test('all six are cloud tools, not file tools', () {
+      for (final name in browserTools) {
+        expect(ToolRegistry.isCloudTool(name), isTrue);
+        expect(ToolRegistry.isCloudFileTool(name), isFalse);
+      }
+    });
+
+    test('all six are offered to the cloud model', () async {
+      final section = await registry.cloudToolsSection();
+      for (final name in browserTools) {
+        expect(section, contains(name));
+      }
+    });
+
+    test('a Blocked browser tool is hidden from the model prompt',
+        () async {
+      final section = await registry.promptSection(
+        blockedTools: {'browser_navigate'},
+      );
+      expect(section, isNot(contains('browser_navigate')));
+      final open = await registry.promptSection();
+      expect(open, contains('browser_navigate'));
+    });
+
+    group('parameter validation (no browser needed)', () {
+      test('navigate requires a non-empty url', () async {
+        for (final params in [
+          <String, dynamic>{},
+          {'url': ''},
+          {'url': '   '},
+        ]) {
+          final result = await registry.executeTool(
+            toolName: 'browser_navigate',
+            params: params,
+          );
+          expect(result.status, ToolStatus.failed);
+          expect(result.message, contains('requires a "url"'));
+          expect(result.isSuccess, isFalse);
+        }
+      });
+
+      test('click requires a numeric ref', () async {
+        for (final params in [
+          <String, dynamic>{},
+          {'ref': 'abc'},
+          {'ref': null},
+        ]) {
+          final result = await registry.executeTool(
+            toolName: 'browser_click',
+            params: params,
+          );
+          expect(result.status, ToolStatus.failed);
+          expect(result.message, contains('requires a "ref"'));
+          expect(result.isSuccess, isFalse);
+        }
+      });
+
+      test('fill requires a ref and non-empty text', () async {
+        for (final params in [
+          <String, dynamic>{'text': 'hello'},
+          {'ref': 2},
+          {'ref': 2, 'text': ''},
+          {'ref': 2, 'text': '   '},
+        ]) {
+          final result = await registry.executeTool(
+            toolName: 'browser_fill',
+            params: params,
+          );
+          expect(result.status, ToolStatus.failed);
+          expect(result.isSuccess, isFalse);
+        }
+      });
+
+      test('scroll requires a valid direction', () async {
+        for (final params in [
+          <String, dynamic>{},
+          {'direction': 'sideways'},
+          {'direction': 'down', 'amount': 0},
+          {'direction': 'down', 'amount': -100},
+        ]) {
+          final result = await registry.executeTool(
+            toolName: 'browser_scroll',
+            params: params,
+          );
+          expect(result.status, ToolStatus.failed);
+          expect(result.isSuccess, isFalse);
+        }
+      });
+
+      test('read_text requires a positive max_chars', () async {
+        for (final maxChars in [0, -50]) {
+          final result = await registry.executeTool(
+            toolName: 'browser_read_text',
+            params: {'max_chars': maxChars},
+          );
+          expect(result.status, ToolStatus.failed);
+          expect(result.message, contains('more than 0'));
+          expect(result.isSuccess, isFalse);
+        }
+      });
+
+      test('with no browser controller the tools fail honestly',
+          () async {
+        BrowserDriver.instance.resetForTest();
+        for (final call in [
+          (
+            tool: 'browser_navigate',
+            params: <String, dynamic>{'url': 'https://app.artistly.ai/'},
+          ),
+          (tool: 'browser_snapshot', params: <String, dynamic>{}),
+          (tool: 'browser_click', params: <String, dynamic>{'ref': 4}),
+          (
+            tool: 'browser_fill',
+            params: <String, dynamic>{'ref': 2, 'text': 'hello'},
+          ),
+          (
+            tool: 'browser_scroll',
+            params: <String, dynamic>{'direction': 'down'},
+          ),
+          (tool: 'browser_read_text', params: <String, dynamic>{}),
+        ]) {
+          final result = await registry.executeTool(
+            toolName: call.tool,
+            params: call.params,
+          );
+          expect(result.status, ToolStatus.failed);
+          expect(result.message, contains('not ready'));
+          expect(result.isSuccess, isFalse);
+        }
+      });
+    });
+
+    group('wiring (scripted browser)', () {
+      late ScriptedPieceBWebViewPlatform platform;
+      late ScriptedPieceBPage page;
+
+      setUp(() {
+        BrowserDriver.instance.resetForTest();
+        platform = ScriptedPieceBWebViewPlatform();
+        WebViewPlatform.instance = platform;
+        page = ScriptedPieceBPage();
+        final controller = WebViewController();
+        platform.lastController.jsHandler = page.answer;
+        BrowserDriver.instance.registerController(controller);
+      });
+
+      tearDown(() {
+        BrowserDriver.instance.resetForTest();
+      });
+
+      test('navigate refuses an off-allowlist host before loading',
+          () async {
+        final result = await registry.executeTool(
+          toolName: 'browser_navigate',
+          params: {'url': 'https://youtube.com/'},
+        );
+        expect(result.status, ToolStatus.failed);
+        expect(result.message, contains('youtube.com'));
+        expect(platform.lastController.loadedUrls, isEmpty);
+      });
+
+      test('navigate opens an allowed site and returns its snapshot',
+          () async {
+        final result = await registry.executeTool(
+          toolName: 'browser_navigate',
+          params: {'url': 'https://app.artistly.ai/'},
+        );
+        expect(result.status, ToolStatus.success);
+        expect(result.message, contains('Fake Store'));
+        expect(result.message, contains('[4] button "Sign in"'));
+        expect(
+          platform.lastController.loadedUrls,
+          [Uri.parse('https://app.artistly.ai/')],
+        );
+      });
+
+      test('snapshot returns the numbered page', () async {
+        final result = await registry.executeTool(
+          toolName: 'browser_snapshot',
+          params: {},
+        );
+        expect(result.status, ToolStatus.success);
+        expect(result.message, contains('[2] input "Email address"'));
+        expect(result.message, contains('[6] link "About us"'));
+      });
+
+      test('click clicks a button ref from the snapshot', () async {
+        await registry.executeTool(
+          toolName: 'browser_snapshot',
+          params: {},
+        );
+        final result = await registry.executeTool(
+          toolName: 'browser_click',
+          params: {'ref': 4},
+        );
+        expect(result.status, ToolStatus.success);
+        expect(result.message, contains('Sign in'));
+        expect(page.clickedRef, 4);
+      });
+
+      test('click reports a mutating button in its data', () async {
+        await registry.executeTool(
+          toolName: 'browser_snapshot',
+          params: {},
+        );
+        final result = await registry.executeTool(
+          toolName: 'browser_click',
+          params: {'ref': 5},
+        );
+        expect(result.status, ToolStatus.success);
+        expect(result.data?['mutating'], isTrue);
+      });
+
+      test('click on a ref that is not in the snapshot fails honestly',
+          () async {
+        await registry.executeTool(
+          toolName: 'browser_snapshot',
+          params: {},
+        );
+        final result = await registry.executeTool(
+          toolName: 'browser_click',
+          params: {'ref': 99},
+        );
+        expect(result.status, ToolStatus.failed);
+        expect(result.message, contains('No element [99]'));
+        expect(page.clickedRef, isNull);
+      });
+
+      test('click on a heading is refused, not clicked', () async {
+        await registry.executeTool(
+          toolName: 'browser_snapshot',
+          params: {},
+        );
+        final result = await registry.executeTool(
+          toolName: 'browser_click',
+          params: {'ref': 1},
+        );
+        expect(result.status, ToolStatus.failed);
+        expect(page.clickedRef, isNull);
+      });
+
+      test('fill fills an input and verifies the value stuck', () async {
+        await registry.executeTool(
+          toolName: 'browser_snapshot',
+          params: {},
+        );
+        final result = await registry.executeTool(
+          toolName: 'browser_fill',
+          params: {'ref': 2, 'text': 'aaron@example.com'},
+        );
+        expect(result.status, ToolStatus.success);
+        expect(result.data?['value'], 'aaron@example.com');
+        expect(page.filledRef, 2);
+      });
+
+      test('fill on a password field is refused', () async {
+        await registry.executeTool(
+          toolName: 'browser_snapshot',
+          params: {},
+        );
+        final result = await registry.executeTool(
+          toolName: 'browser_fill',
+          params: {'ref': 3, 'text': 'hunter2'},
+        );
+        expect(result.status, ToolStatus.failed);
+        expect(result.message, contains('password'));
+        expect(page.filledRef, isNull);
+      });
+
+      test('fill on a missing ref fails honestly', () async {
+        await registry.executeTool(
+          toolName: 'browser_snapshot',
+          params: {},
+        );
+        final result = await registry.executeTool(
+          toolName: 'browser_fill',
+          params: {'ref': 99, 'text': 'hello'},
+        );
+        expect(result.status, ToolStatus.failed);
+        expect(result.message, contains('No element [99]'));
+      });
+
+      test('scroll moves down and reports the position', () async {
+        final result = await registry.executeTool(
+          toolName: 'browser_scroll',
+          params: {'direction': 'down'},
+        );
+        expect(result.status, ToolStatus.success);
+        expect(result.message, contains('Scrolled down'));
+        expect(result.data?['scrollY'], 800);
+        expect(result.data?['maxScrollY'], 1600);
+      });
+
+      test('read_text returns the page text', () async {
+        final result = await registry.executeTool(
+          toolName: 'browser_read_text',
+          params: {},
+        );
+        expect(result.status, ToolStatus.success);
+        expect(result.message, contains('Fake Store'));
+        expect(result.message, isNot(contains('cut off')));
+      });
+
+      test('read_text honours max_chars', () async {
+        final result = await registry.executeTool(
+          toolName: 'browser_read_text',
+          params: {'max_chars': 20},
+        );
+        expect(result.status, ToolStatus.success);
+        expect(result.message, contains('Text cut off after 20 characters'));
+        // The cut text itself is the first 20 chars of the page text
+        // (which spans lines, so it is checked as a prefix, not a line).
+        expect(
+          result.message,
+          startsWith(page.pageText.substring(0, 20)),
+        );
+      });
+    });
+  });
+}
+
+/// A minimal scripted WebView platform for the Piece B wiring tests.
+///
+/// The driver tests (browser_driver_test.dart) already pin the
+/// primitives themselves against a full page model. This fake only
+/// proves the wiring — registry → driver → page → result — so it
+/// answers each driver script with canned JSON routed on the `kind:`
+/// markers, and records loads so the allowlist test can prove nothing
+/// was opened.
+class ScriptedPieceBWebViewController extends PlatformWebViewController {
+  ScriptedPieceBWebViewController(
+    PlatformWebViewControllerCreationParams params,
+    this.loadedUrls,
+  ) : super.implementation(params);
+
+  final List<Uri> loadedUrls;
+  final List<String> scripts = [];
+
+  /// Answers `runJavaScriptReturningResult`. Set by each test.
+  Object? Function(String script)? jsHandler;
+
+  /// What `currentUrl()` reports.
+  String currentUrlValue = 'https://app.artistly.ai/';
+
+  @override
+  Future<void> loadRequest(LoadRequestParams params) async {
+    loadedUrls.add(params.uri);
+    // Simulate the screen's onPageFinished callback.
+    unawaited(
+      Future.microtask(
+        () => BrowserDriver.instance.notifyPageFinished(
+          params.uri.toString(),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Future<void> setJavaScriptMode(JavaScriptMode mode) async {}
+
+  @override
+  Future<void> setPlatformNavigationDelegate(
+    PlatformNavigationDelegate delegate,
+  ) async {}
+
+  @override
+  Future<void> addJavaScriptChannel(
+    JavaScriptChannelParams params,
+  ) async {}
+
+  @override
+  Future<String?> getTitle() async => 'Fake page';
+
+  @override
+  Future<bool> canGoBack() async => false;
+
+  @override
+  Future<bool> canGoForward() async => false;
+
+  @override
+  Future<void> reload() async {}
+
+  @override
+  Future<String?> currentUrl() async => currentUrlValue;
+
+  @override
+  Future<void> runJavaScript(String javaScript) async {
+    scripts.add(javaScript);
+  }
+
+  @override
+  Future<Object> runJavaScriptReturningResult(String javaScript) async {
+    scripts.add(javaScript);
+    final handler = jsHandler;
+    if (handler == null) {
+      throw StateError('No jsHandler set for script: $javaScript');
+    }
+    final result = handler(javaScript);
+    return result ?? '';
+  }
+}
+
+class ScriptedPieceBNavigationDelegate extends PlatformNavigationDelegate {
+  ScriptedPieceBNavigationDelegate(
+    PlatformNavigationDelegateCreationParams params,
+  ) : super.implementation(params);
+
+  @override
+  Future<void> setOnNavigationRequest(
+    NavigationRequestCallback callback,
+  ) async {}
+
+  @override
+  Future<void> setOnPageFinished(PageEventCallback callback) async {}
+
+  @override
+  Future<void> setOnProgress(ProgressCallback callback) async {}
+
+  @override
+  Future<void> setOnWebResourceError(
+    WebResourceErrorCallback callback,
+  ) async {}
+}
+
+class ScriptedPieceBWebViewWidget extends PlatformWebViewWidget {
+  ScriptedPieceBWebViewWidget(
+    PlatformWebViewWidgetCreationParams params,
+  ) : super.implementation(params);
+
+  @override
+  Widget build(BuildContext context) => const SizedBox();
+}
+
+class ScriptedPieceBWebViewPlatform extends WebViewPlatform {
+  late ScriptedPieceBWebViewController lastController;
+
+  @override
+  PlatformWebViewController createPlatformWebViewController(
+    PlatformWebViewControllerCreationParams params,
+  ) {
+    lastController = ScriptedPieceBWebViewController(params, []);
+    return lastController;
+  }
+
+  @override
+  PlatformNavigationDelegate createPlatformNavigationDelegate(
+    PlatformNavigationDelegateCreationParams params,
+  ) {
+    return ScriptedPieceBNavigationDelegate(params);
+  }
+
+  @override
+  PlatformWebViewWidget createPlatformWebViewWidget(
+    PlatformWebViewWidgetCreationParams params,
+  ) {
+    return ScriptedPieceBWebViewWidget(params);
+  }
+}
+
+/// The canned page the Piece B wiring tests drive: six elements, the
+/// same kinds the driver tests use, so refs mean the same thing here
+/// as there. [answer] routes on the `kind:` markers in the driver
+/// scripts; anything else throws, so a wiring mistake that sends a
+/// script this page never saw fails loudly instead of silently.
+class ScriptedPieceBPage {
+  String pageText =
+      'Fake Store\nThe best fake goods.\nFree shipping over \$25.';
+
+  int? clickedRef;
+  int? filledRef;
+
+  static const _elements = [
+    (kind: 'heading', label: 'Fake Store'),
+    (kind: 'input', label: 'Email address'),
+    (kind: 'password', label: 'Password'),
+    (kind: 'button', label: 'Sign in'),
+    (kind: 'button', label: 'Buy now — \$9.99'),
+    (kind: 'link', label: 'About us'),
+  ];
+
+  String answer(String script) {
+    if (script.contains("kind: 'snapshot'")) {
+      return jsonEncode({
+        'kind': 'snapshot',
+        'title': 'Fake Store',
+        'url': 'https://app.artistly.ai/shop',
+        'elements': [
+          for (var i = 0; i < _elements.length; i++)
+            {
+              'ref': i + 1,
+              'kind': _elements[i].kind,
+              'label': _elements[i].label,
+            },
+        ],
+        'dropped': 0,
+      });
+    }
+    if (script.contains("kind: 'click'")) {
+      final match = RegExp(r'\}\)\((\d+)\)\s*$').firstMatch(script.trim());
+      final ref = int.parse(match!.group(1)!);
+      if (ref < 1 || ref > _elements.length) {
+        return jsonEncode({
+          'kind': 'click',
+          'clicked': false,
+          'reason': 'not found',
+        });
+      }
+      final kind = _elements[ref - 1].kind;
+      if (kind != 'button' && kind != 'link') {
+        return jsonEncode({
+          'kind': 'click',
+          'clicked': false,
+          'reason': 'not clickable',
+        });
+      }
+      clickedRef = ref;
+      return jsonEncode({
+        'kind': 'click',
+        'clicked': true,
+        'text': _elements[ref - 1].label,
+      });
+    }
+    if (script.contains("kind: 'fill'")) {
+      final match = RegExp(
+        r'\}\)\(\s*(\d+)\s*,\s*("(?:[^"\\]|\\.)*")\s*\)\s*$',
+      ).firstMatch(script.trim());
+      final ref = int.parse(match!.group(1)!);
+      final text = jsonDecode(match.group(2)!) as String;
+      if (ref < 1 || ref > _elements.length) {
+        return jsonEncode({'kind': 'fill', 'found': false});
+      }
+      final kind = _elements[ref - 1].kind;
+      if (kind == 'password') {
+        return jsonEncode({
+          'kind': 'fill',
+          'found': true,
+          'refused': 'password',
+        });
+      }
+      if (kind != 'input' && kind != 'select') {
+        return jsonEncode({
+          'kind': 'fill',
+          'found': true,
+          'refused': 'not a field',
+        });
+      }
+      filledRef = ref;
+      return jsonEncode({
+        'kind': 'fill',
+        'found': true,
+        'value': text,
+      });
+    }
+    if (script.contains("kind: 'scroll'")) {
+      return jsonEncode({
+        'kind': 'scroll',
+        'scrolled': true,
+        'scrollY': 800,
+        'maxScrollY': 1600,
+      });
+    }
+    if (script.contains("kind: 'read-text'")) {
+      final match = RegExp(r'\}\)\((\d+)\)\s*$').firstMatch(script.trim());
+      final maxChars = int.parse(match!.group(1)!);
+      final truncated = pageText.length > maxChars;
+      final text = truncated ? pageText.substring(0, maxChars) : pageText;
+      return jsonEncode({
+        'kind': 'read-text',
+        'text': text,
+        'truncated': truncated,
+      });
+    }
+    throw StateError('ScriptedPieceBPage: unhandled script: $script');
+  }
 }

@@ -192,6 +192,125 @@ class ToolRegistry {
       ),
     );
 
+    // Browser agent tools (build #135, Piece B of the general browser
+    // agent plan): the six tools from plan §2. Each gets its own
+    // Tools-screen entry and its own Allow/Ask/Block, default Ask.
+    // `generate_on_site` above stays exactly as it is — the specialised
+    // Artistly recipe remains the fast path for images. The loop that
+    // chains these tools is Piece C; until then they work one call per
+    // turn like any other tool.
+    add(
+      ToolDefinition(
+        name: 'browser_navigate',
+        description:
+            'Open a web address in the in-app browser. Only sites on the '
+            'allowlist may be opened — anything else is refused before '
+            'anything loads. Returns the page as a numbered snapshot. '
+            'Use it to start a web job, or to follow a link the user '
+            'gave you.',
+        parameters: {
+          'url': {'type': 'string', 'description': 'Web address to open'},
+        },
+        required: ['url'],
+        implemented: true,
+      ),
+    );
+
+    add(
+      ToolDefinition(
+        name: 'browser_snapshot',
+        description:
+            'Show the current page in the in-app browser as a compact, '
+            'numbered snapshot — headings, inputs, buttons, and links, '
+            'each with a short number to click or fill. Call it after '
+            'any action whose result you cannot already see.',
+        parameters: {},
+        required: const [],
+        implemented: true,
+      ),
+    );
+
+    add(
+      ToolDefinition(
+        name: 'browser_click',
+        description:
+            'Click the numbered element from the latest snapshot in the '
+            'in-app browser. The element must be a button or a link; '
+            'anything else is refused. Reports honestly when the element '
+            'is gone — take a fresh snapshot and try again.',
+        parameters: {
+          'ref': {
+            'type': 'number',
+            'description': 'Element number from the latest snapshot',
+          },
+        },
+        required: ['ref'],
+        implemented: true,
+      ),
+    );
+
+    add(
+      ToolDefinition(
+        name: 'browser_fill',
+        description:
+            'Fill a numbered input or text area in the in-app browser '
+            'with text. Verifies the text stuck. Never fills a password '
+            'field — those are refused.',
+        parameters: {
+          'ref': {
+            'type': 'number',
+            'description': 'Element number from the latest snapshot',
+          },
+          'text': {'type': 'string', 'description': 'Text to fill in'},
+        },
+        required: ['ref', 'text'],
+        implemented: true,
+      ),
+    );
+
+    add(
+      ToolDefinition(
+        name: 'browser_scroll',
+        description:
+            'Scroll the page in the in-app browser up or down so more of '
+            'it enters the snapshot. Snapshots only show what is on '
+            'screen, so scroll to see the rest of a long page.',
+        parameters: {
+          'direction': {
+            'type': 'string',
+            'description': '"down" or "up"',
+          },
+          'amount': {
+            'type': 'number',
+            'description':
+                'Optional scroll distance in CSS pixels (default: one screenful)',
+          },
+        },
+        required: ['direction'],
+        implemented: true,
+      ),
+    );
+
+    add(
+      ToolDefinition(
+        name: 'browser_read_text',
+        description:
+            'Read the visible text of the current page in the in-app '
+            'browser — headings and paragraphs, no markup. For '
+            'read-the-article or find-the-price jobs. Long pages come '
+            'back cut with a note saying so.',
+        parameters: {
+          'max_chars': {
+            'type': 'number',
+            'description':
+                'Optional maximum characters to return (default 4000)',
+          },
+        },
+        required: const [],
+        implemented: true,
+      ),
+    );
+
     add(
       ToolDefinition(
         name: 'open_app',
@@ -760,6 +879,15 @@ class ToolRegistry {
     // Browser generation (build #116): Artistly images on a cloud turn,
     // Ask first — never silent, never a file tool.
     'generate_on_site',
+    // Browser agent tools (build #135, Piece B): the six general
+    // browser tools. Same Ask-first default as generate_on_site —
+    // never silent, never file tools.
+    'browser_navigate',
+    'browser_snapshot',
+    'browser_click',
+    'browser_fill',
+    'browser_scroll',
+    'browser_read_text',
   };
 
   /// Whether [toolName] may run on a cloud turn.
@@ -972,6 +1100,18 @@ class ToolRegistry {
         return _executeWebSearch(params);
       case 'generate_on_site':
         return _executeGenerateOnSite(params);
+      case 'browser_navigate':
+        return _executeBrowserNavigate(params);
+      case 'browser_snapshot':
+        return _executeBrowserSnapshot(params);
+      case 'browser_click':
+        return _executeBrowserClick(params);
+      case 'browser_fill':
+        return _executeBrowserFill(params);
+      case 'browser_scroll':
+        return _executeBrowserScroll(params);
+      case 'browser_read_text':
+        return _executeBrowserReadText(params);
       case 'create_note':
         return _executeCreateNote(params);
       case 'read_notes':
@@ -2188,6 +2328,198 @@ class ToolRegistry {
       case BrowserGenerationStatus.failed:
         return ToolResult.failed(result.message);
     }
+  }
+
+  /// Reads an integer tool parameter, or null when it is missing or
+  /// not a number. JSON numbers arrive as int or double; a numeric
+  /// string is accepted too, so a model that quotes its refs still
+  /// works. Anything else fails with a clear message at the call site,
+  /// never with a cast throw.
+  static int? _asInt(Object? value) {
+    if (value is num) return value.toInt();
+    if (value is String) return int.tryParse(value.trim());
+    return null;
+  }
+
+  /// Browser agent tools (build #135, Piece B). Each one is a thin
+  /// wrapper over the Piece A driver methods in [BrowserDriver] — no
+  /// new driver work here, and no loop: the model calls one tool per
+  /// turn until Piece C chains them. A driver failure mid-run returns
+  /// a failed result instead of throwing out of executeTool and
+  /// killing the turn, the same rule as _executeGenerateOnSite.
+  Future<ToolResult> _executeBrowserNavigate(
+    Map<String, dynamic> params,
+  ) async {
+    final url = (params['url'] as String?)?.trim();
+    if (url == null || url.isEmpty) {
+      return ToolResult.failed('browser_navigate requires a "url".');
+    }
+    BrowserNavigateResult result;
+    try {
+      result = await BrowserDriver.instance.navigateTo(url);
+    } catch (e) {
+      return ToolResult.failed('Could not open $url in the browser: $e');
+    }
+    if (!result.ok) {
+      return ToolResult.failed(result.message);
+    }
+    // The plan wants the new snapshot back with the navigation, so the
+    // model can pick its next action from the page it just landed on.
+    // A snapshot that cannot be read does not undo the navigation —
+    // the open still happened, and the message says so.
+    BrowserSnapshot? snapshot;
+    try {
+      snapshot = await BrowserDriver.instance.snapshotPage();
+    } catch (_) {
+      snapshot = null;
+    }
+    final message = snapshot == null
+        ? '${result.message} (Could not snapshot the page — ask for a '
+            'snapshot.)'
+        : '${result.message}\n${snapshot.format()}';
+    return ToolResult.success(
+      message,
+      data: {'url': result.url, 'title': result.title},
+    );
+  }
+
+  Future<ToolResult> _executeBrowserSnapshot(
+    Map<String, dynamic> params,
+  ) async {
+    BrowserSnapshot? snapshot;
+    try {
+      snapshot = await BrowserDriver.instance.snapshotPage();
+    } catch (e) {
+      return ToolResult.failed('Could not read the page: $e');
+    }
+    if (snapshot == null) {
+      return ToolResult.failed(
+        'Could not read the page — the browser tab is not ready yet. '
+        'Open the Browser tab once, then ask again.',
+      );
+    }
+    return ToolResult.success(
+      snapshot.format(),
+      data: {'url': snapshot.url, 'title': snapshot.title},
+    );
+  }
+
+  Future<ToolResult> _executeBrowserClick(
+    Map<String, dynamic> params,
+  ) async {
+    final ref = _asInt(params['ref']);
+    if (ref == null) {
+      return ToolResult.failed(
+        'browser_click requires a "ref" number from the latest snapshot.',
+      );
+    }
+    BrowserClickResult result;
+    try {
+      result = await BrowserDriver.instance.clickRef(ref);
+    } catch (e) {
+      return ToolResult.failed('Could not click [$ref]: $e');
+    }
+    if (!result.ok) {
+      return ToolResult.failed(result.message);
+    }
+    return ToolResult.success(
+      result.message,
+      data: {'label': result.label, 'mutating': result.mutating},
+    );
+  }
+
+  Future<ToolResult> _executeBrowserFill(
+    Map<String, dynamic> params,
+  ) async {
+    final ref = _asInt(params['ref']);
+    if (ref == null) {
+      return ToolResult.failed(
+        'browser_fill requires a "ref" number from the latest snapshot.',
+      );
+    }
+    final text = (params['text'] as String?)?.trim();
+    if (text == null || text.isEmpty) {
+      return ToolResult.failed(
+        'browser_fill requires non-empty "text".',
+      );
+    }
+    BrowserFillResult result;
+    try {
+      result = await BrowserDriver.instance.fillRef(ref, text);
+    } catch (e) {
+      return ToolResult.failed('Could not fill [$ref]: $e');
+    }
+    if (!result.ok) {
+      return ToolResult.failed(result.message);
+    }
+    return ToolResult.success(
+      result.message,
+      data: {'value': result.value},
+    );
+  }
+
+  Future<ToolResult> _executeBrowserScroll(
+    Map<String, dynamic> params,
+  ) async {
+    final direction =
+        (params['direction'] as String?)?.trim().toLowerCase();
+    if (direction == null || direction.isEmpty) {
+      return ToolResult.failed(
+        'browser_scroll requires a "direction" ("down" or "up").',
+      );
+    }
+    if (direction != 'down' && direction != 'up') {
+      return ToolResult.failed(
+        'browser_scroll direction must be "down" or "up", '
+        'not "$direction".',
+      );
+    }
+    final amount = _asInt(params['amount']);
+    if (amount != null && amount <= 0) {
+      return ToolResult.failed(
+        'browser_scroll "amount" must be more than 0.',
+      );
+    }
+    BrowserScrollResult result;
+    try {
+      result = await BrowserDriver.instance.scrollPage(
+        direction: direction,
+        amount: amount,
+      );
+    } catch (e) {
+      return ToolResult.failed('Could not scroll the page: $e');
+    }
+    if (!result.ok) {
+      return ToolResult.failed(result.message);
+    }
+    return ToolResult.success(
+      result.message,
+      data: {'scrollY': result.scrollY, 'maxScrollY': result.maxScrollY},
+    );
+  }
+
+  Future<ToolResult> _executeBrowserReadText(
+    Map<String, dynamic> params,
+  ) async {
+    final maxChars = _asInt(params['max_chars']) ?? 4000;
+    if (maxChars <= 0) {
+      return ToolResult.failed(
+        'browser_read_text "max_chars" must be more than 0.',
+      );
+    }
+    String? text;
+    try {
+      text = await BrowserDriver.instance.readPageText(maxChars: maxChars);
+    } catch (e) {
+      return ToolResult.failed('Could not read the page: $e');
+    }
+    if (text == null) {
+      return ToolResult.failed(
+        'Could not read the page — the browser tab is not ready yet. '
+        'Open the Browser tab once, then ask again.',
+      );
+    }
+    return ToolResult.success(text);
   }
 
   Future<ToolResult> _executeCreateNote(Map<String, dynamic> params) async {
