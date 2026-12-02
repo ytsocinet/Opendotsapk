@@ -7,7 +7,9 @@
 /// stay in the settings provider — this file is only the rules table.
 ///
 /// A rule is template-only in Piece A: `mode` is always `'template'`
-/// here, and the column exists for Piece B.
+/// here, and the column exists for Piece B. Piece B (build #136) lets a
+/// rule be `'model'` instead — Cypher composes the reply from the
+/// incoming text, with the template as the fallback.
 library;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -51,11 +53,14 @@ class AutoReplyRulesNotifier extends StateNotifier<List<AutoReplyRule>> {
 
   /// Create a rule. Returns the created rule, with a `rule-<uuid>` id.
   /// The number is stored as Aaron typed it; matching normalises both
-  /// sides to digits, so formatting here does not matter.
+  /// sides to digits, so formatting here does not matter. [mode] is
+  /// `'template'` unless Piece B's "Let Cypher write it" switch says
+  /// otherwise.
   Future<AutoReplyRule> createRule({
     required String contactName,
     required String phoneNumber,
     required String templateText,
+    String mode = 'template',
   }) async {
     final now = DateTime.now();
     final rule = AutoReplyRule(
@@ -63,7 +68,7 @@ class AutoReplyRulesNotifier extends StateNotifier<List<AutoReplyRule>> {
       contactName: contactName,
       phoneNumber: phoneNumber,
       enabled: true,
-      mode: 'template',
+      mode: mode,
       templateText: templateText,
       createdAt: now,
       updatedAt: now,
@@ -91,6 +96,16 @@ class AutoReplyRulesNotifier extends StateNotifier<List<AutoReplyRule>> {
     final index = state.indexWhere((r) => r.id == id);
     if (index < 0) return false;
     return updateRule(state[index].copyWith(enabled: enabled));
+  }
+
+  /// Switch a rule between `'template'` and `'model'` (Piece B). Any
+  /// other value is treated as template-only by the service, so the
+  /// stored value is clamped here. Returns false for an unknown id.
+  Future<bool> setRuleMode(String id, String mode) async {
+    final index = state.indexWhere((r) => r.id == id);
+    if (index < 0) return false;
+    final safeMode = mode == 'model' ? 'model' : 'template';
+    return updateRule(state[index].copyWith(mode: safeMode));
   }
 
   /// Delete a rule. Returns false — and deletes nothing — for an id

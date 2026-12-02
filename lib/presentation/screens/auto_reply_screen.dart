@@ -17,6 +17,12 @@
 /// then write the template — the exact text Cypher sends back, word
 /// for word. One reply per contact per cooldown window (30 minutes by
 /// default); a second text inside the window gets nothing.
+///
+/// Piece B (build #136): a rule can be flipped to "Let Cypher write
+/// it", so the reply is composed from the incoming text by his cloud
+/// provider instead of the fixed template (the template stays as the
+/// fallback when composing fails). Quiet hours — a start/end window,
+/// either end blank means off — silence auto-reply in both modes.
 library;
 
 import 'dart:convert';
@@ -90,6 +96,36 @@ class _AutoReplyScreenState extends ConsumerState<AutoReplyScreen> {
         .updateSetting('auto_reply_enabled', enabled);
   }
 
+  /// Parse a stored "HH:MM" quiet-hours value for the time picker, or
+  /// null when it is blank or malformed (quiet hours off).
+  TimeOfDay? _quietTimeOfDay(String? raw) {
+    final minutes = parseQuietTime(raw);
+    if (minutes == null) return null;
+    return TimeOfDay(hour: minutes ~/ 60, minute: minutes % 60);
+  }
+
+  /// Format a picked time back to the stored "HH:MM" form.
+  String _quietTimeString(TimeOfDay time) =>
+      '${time.hour.toString().padLeft(2, '0')}:'
+      '${time.minute.toString().padLeft(2, '0')}';
+
+  Future<void> _pickQuietTime(String key, TimeOfDay? current) async {
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: current ?? const TimeOfDay(hour: 22, minute: 0),
+    );
+    if (picked == null) return;
+    await ref
+        .read(settingsProvider.notifier)
+        .updateSetting(key, _quietTimeString(picked));
+  }
+
+  Future<void> _clearQuietHours() async {
+    final notifier = ref.read(settingsProvider.notifier);
+    await notifier.updateSetting('auto_reply_quiet_start', '');
+    await notifier.updateSetting('auto_reply_quiet_end', '');
+  }
+
   Future<void> _confirmDelete(
     BuildContext context,
     AutoReplyRule rule,
@@ -124,7 +160,7 @@ class _AutoReplyScreenState extends ConsumerState<AutoReplyScreen> {
       context: context,
       builder: (context) => _RuleEditorDialog(
         rule: rule,
-        onSave: (name, number, template) async {
+        onSave: (name, number, template, mode) async {
           if (rule == null) {
             await ref
                 .read(autoReplyRulesProvider.notifier)
@@ -132,6 +168,7 @@ class _AutoReplyScreenState extends ConsumerState<AutoReplyScreen> {
                   contactName: name,
                   phoneNumber: number,
                   templateText: template,
+                  mode: mode,
                 );
           } else {
             await ref
@@ -141,6 +178,7 @@ class _AutoReplyScreenState extends ConsumerState<AutoReplyScreen> {
                     contactName: name,
                     phoneNumber: number,
                     templateText: template,
+                    mode: mode,
                   ),
                 );
           }
@@ -158,6 +196,11 @@ class _AutoReplyScreenState extends ConsumerState<AutoReplyScreen> {
     final cooldownMinutes =
         settings['auto_reply_cooldown_minutes'] as int? ?? 30;
     final myNumber = settings['my_phone_number'] as String? ?? '';
+    final quietStart = settings['auto_reply_quiet_start'] as String? ?? '';
+    final quietEnd = settings['auto_reply_quiet_end'] as String? ?? '';
+    final quietStartTime = _quietTimeOfDay(quietStart);
+    final quietEndTime = _quietTimeOfDay(quietEnd);
+    final quietOn = quietStartTime != null && quietEndTime != null;
     if (!_myNumberEdited && _myNumberController.text != myNumber) {
       // Seed the field from the stored value once; afterwards the
       // controller owns the text so typing does not fight rebuilds.
@@ -197,7 +240,7 @@ class _AutoReplyScreenState extends ConsumerState<AutoReplyScreen> {
                     title: const Text('Auto-reply'),
                     subtitle: const Text(
                       'When on, Cypher replies to texts from your chosen '
-                      'contacts below with the template you wrote — '
+                      'contacts below with the reply you set for them — '
                       'nothing else, no one else. SMS only.',
                     ),
                     value: masterEnabled,
@@ -237,6 +280,76 @@ class _AutoReplyScreenState extends ConsumerState<AutoReplyScreen> {
               ),
             ),
           ),
+          const SizedBox(height: 16),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Quiet hours',
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                      ),
+                      if (quietOn)
+                        TextButton(
+                          onPressed: _clearQuietHours,
+                          child: const Text('Turn off'),
+                        ),
+                    ],
+                  ),
+                  Text(
+                    quietOn
+                        ? 'No auto-replies between '
+                            '${_quietTimeString(quietStartTime)} and '
+                            '${_quietTimeString(quietEndTime)} — in either '
+                            'mode, not even the template.'
+                        : 'Set a window when Cypher stays silent. Leave '
+                            'either end blank to keep quiet hours off.',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () => _pickQuietTime(
+                            'auto_reply_quiet_start',
+                            quietStartTime,
+                          ),
+                          child: Text(
+                            quietStartTime == null
+                                ? 'Start time'
+                                : 'From ${_quietTimeString(quietStartTime)}',
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () => _pickQuietTime(
+                            'auto_reply_quiet_end',
+                            quietEndTime,
+                          ),
+                          child: Text(
+                            quietEndTime == null
+                                ? 'End time'
+                                : 'To ${_quietTimeString(quietEndTime)}',
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
           const SizedBox(height: 24),
           Text(
             'RULES · ${rules.length}',
@@ -264,7 +377,10 @@ class _AutoReplyScreenState extends ConsumerState<AutoReplyScreen> {
                         : rule.contactName,
                   ),
                   subtitle: Text(
-                    '${rule.phoneNumber}\n${rule.templateText}',
+                    rule.mode == 'model'
+                        ? '${rule.phoneNumber}\nLet Cypher write it — '
+                            'template is the fallback'
+                        : '${rule.phoneNumber}\n${rule.templateText}',
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -385,6 +501,7 @@ class _RuleEditorDialog extends StatefulWidget {
     String name,
     String number,
     String template,
+    String mode,
   )
   onSave;
 
@@ -396,6 +513,7 @@ class _RuleEditorDialogState extends State<_RuleEditorDialog> {
   late final TextEditingController _nameController;
   late final TextEditingController _numberController;
   late final TextEditingController _templateController;
+  late bool _modelMode;
   String? _error;
 
   @override
@@ -409,6 +527,7 @@ class _RuleEditorDialogState extends State<_RuleEditorDialog> {
     _templateController = TextEditingController(
       text: rule?.templateText ?? _defaultTemplate,
     );
+    _modelMode = rule?.mode == 'model';
   }
 
   @override
@@ -486,7 +605,12 @@ class _RuleEditorDialogState extends State<_RuleEditorDialog> {
       setState(() => _error = 'Write the reply text first.');
       return;
     }
-    await widget.onSave(name, number, template);
+    await widget.onSave(
+      name,
+      number,
+      template,
+      _modelMode ? 'model' : 'template',
+    );
     if (mounted) Navigator.pop(context);
   }
 
@@ -536,6 +660,18 @@ class _RuleEditorDialogState extends State<_RuleEditorDialog> {
                 border: OutlineInputBorder(),
               ),
               maxLines: 4,
+            ),
+            const SizedBox(height: 8),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Let Cypher write it'),
+              subtitle: const Text(
+                'Cypher composes a short reply from their message using '
+                'your cloud provider. Their words leave the phone for that '
+                'one call. If it fails, the reply text above is sent instead.',
+              ),
+              value: _modelMode,
+              onChanged: (value) => setState(() => _modelMode = value),
             ),
             if (_error != null) ...[
               const SizedBox(height: 12),

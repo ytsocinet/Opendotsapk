@@ -460,6 +460,39 @@ void main() {
     });
   });
 
+  group('preferredCandidate (build #136)', () {
+    test('the stored pick wins when it is configured', () async {
+      await router.refreshCandidates(
+        hasApiKey: (id) async => id == 'gemini' || id == 'custom',
+        providerConfig: (id) async => id == 'custom'
+            ? {'model': 'qwen2.5-coder:3b'}
+            : const <String, String>{},
+      );
+      final picked = router.preferredCandidate('custom');
+      expect(picked?.provider.id, 'custom');
+      expect(picked?.modelId, 'qwen2.5-coder:3b');
+    });
+
+    test('an unconfigured pick falls back to the first candidate', () async {
+      await router.refreshCandidates(
+        hasApiKey: (id) async => id == 'gemini',
+        providerConfig: (id) async => const <String, String>{},
+      );
+      final picked = router.preferredCandidate('openai');
+      expect(picked?.provider.id, 'gemini');
+    });
+
+    test('no pick returns the first candidate; no candidates returns null', () async {
+      await router.refreshCandidates(
+        hasApiKey: (id) async => id == 'gemini',
+        providerConfig: (id) async => const <String, String>{},
+      );
+      expect(router.preferredCandidate(null)?.provider.id, 'gemini');
+      router.setCandidates(const []);
+      expect(router.preferredCandidate('gemini'), isNull);
+    });
+  });
+
   group('engine label (build #106)', () {
     test('a cloud decision names the provider and model', () {
       final d = RouteDecision(

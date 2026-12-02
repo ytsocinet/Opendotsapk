@@ -189,6 +189,21 @@ class RouterService {
   /// this is false, and [decide] then refuses cloud for every turn.
   bool get hasCloud => _candidates.isNotEmpty;
 
+  /// The cloud provider+model a turn would use: the
+  /// `active_cloud_provider` pick when it is actually configured, else
+  /// the first candidate. Null when no cloud provider is configured at
+  /// all. Mirrors the pick inside [decide] so the background auto-reply
+  /// task (Piece B) can use the same provider/model without a chat
+  /// turn — call [refreshCandidates] first.
+  ({CloudProvider provider, String modelId})? preferredCandidate(
+    String? preferredProviderId,
+  ) {
+    for (final c in _candidates) {
+      if (c.provider.id == preferredProviderId) return c;
+    }
+    return _candidates.isEmpty ? null : _candidates.first;
+  }
+
   /// The best cloud option able to accept an image, if any.
   ({CloudProvider provider, String modelId})? get visionCandidate {
     for (final c in _candidates) {

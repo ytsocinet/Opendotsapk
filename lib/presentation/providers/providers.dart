@@ -898,6 +898,12 @@ class SettingsNotifier extends StateNotifier<Map<String, dynamic>> {
     'auto_reply_enabled': false,
     'auto_reply_cooldown_minutes': 30,
     'my_phone_number': '',
+    // Auto-reply quiet hours (build #136, Piece B): "HH:MM" 24-hour
+    // strings. Either one blank means off. While the window is active
+    // nothing is sent at all, in either reply mode — not even the
+    // template.
+    'auto_reply_quiet_start': '',
+    'auto_reply_quiet_end': '',
   };
 
   final DatabaseHelper _db = DatabaseHelper.instance;
@@ -1007,6 +1013,8 @@ class SettingsNotifier extends StateNotifier<Map<String, dynamic>> {
       'active_persona_id',
       'last_ide_file',
       'my_phone_number',
+      'auto_reply_quiet_start',
+      'auto_reply_quiet_end',
     ]) {
       final raw = await _db.getPreference(key);
       if (raw != null && raw.isNotEmpty) {
