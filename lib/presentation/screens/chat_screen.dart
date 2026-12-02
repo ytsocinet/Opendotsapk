@@ -437,7 +437,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                   : ListView.builder(
                       controller: _scrollController,
                       reverse: true,
-                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                      padding: const EdgeInsets.fromLTRB(18, 8, 18, 16),
                       itemCount: messages.length + (_isThinking ? 1 : 0),
                       itemBuilder: (context, index) {
                         // While a reply is generating, index 0 is the live
@@ -2489,10 +2489,9 @@ class _ChatHeaderState extends State<_ChatHeader>
                 bottom: false,
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
-                  // Clawziod look: the header is five rows — the title row,
-                  // then the weights line, then the engine line (build
-                  // #106), then the WAKE pill, then the persona chip
-                  // (build #122).
+                  // Build #137: the header is two rows — the title row
+                  // (menu, mark, wordmark, persona chip, overflow menu),
+                  // then one slim status row (weights, engine, wake).
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
@@ -2527,8 +2526,8 @@ class _ChatHeaderState extends State<_ChatHeader>
                         // head glyph. Same asset as the splash and settings
                         // header, so the brand is one image everywhere.
                         child: Container(
-                          width: 36,
-                          height: 36,
+                          width: 28,
+                          height: 28,
                           decoration: BoxDecoration(
                             shape: BoxShape.circle,
                             // Upstream look (build #118): thin grey border,
@@ -2538,8 +2537,8 @@ class _ChatHeaderState extends State<_ChatHeader>
                           child: ClipOval(
                             child: Image.asset(
                               'assets/images/clawzilla-mark.png',
-                              width: 36,
-                              height: 36,
+                              width: 28,
+                              height: 28,
                               fit: BoxFit.cover,
                             ),
                           ),
@@ -2565,7 +2564,7 @@ class _ChatHeaderState extends State<_ChatHeader>
                               // theme no longer pins it globally.
                               style: Theme.of(context)
                                   .textTheme
-                                  .titleLarge
+                                  .titleMedium
                                   ?.copyWith(fontFamily: 'monospace'),
                             ),
                             Text(
@@ -2581,6 +2580,12 @@ class _ChatHeaderState extends State<_ChatHeader>
                         ),
                       ),
                       const Spacer(),
+                      // Persona chip (build #122): the active persona,
+                      // emoji + name, tap to switch without leaving
+                      // chat. It rides in the title row now (build
+                      // #137); same widget, same behaviour.
+                      const PersonaChip(),
+                      const SizedBox(width: 4),
                       // No model chip here any more (Nov 12, 2026 — Aaron
                       // asked for it gone): it crowded the header. The
                       // stop-voice button is gone too (build #100): the
@@ -2634,39 +2639,38 @@ class _ChatHeaderState extends State<_ChatHeader>
                         ],
                       ),
                       const SizedBox(height: 6),
-                      // Weights line: what is actually loaded, on its own
-                      // full-width row so it is never squeezed to "WEIG…".
-                      // Full friendly name here — this is now the only
-                      // place the header shows the loaded model, since the
-                      // chip is gone.
-                      Text(
-                        loaded
-                            ? 'WEIGHTS: ${ModelPreflight.friendlyName(path.split('/').last)}'
-                            : 'WEIGHTS: NO MODEL LOADED',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.labelSmall
-                            ?.copyWith(
-                              color: scheme.onSurfaceVariant,
-                            ),
-                      ),
-                      // Engine line (build #106): which engine answered the
-                      // last turn. Hidden until the first routed turn.
-                      // Tappable (build #119): opens the Cloud Models
-                      // screen, so the providers are one tap away instead
-                      // of Settings → Cloud Integration.
-                      if (widget.engineLabel != null)
-                        EngineLabel(
-                          label: 'ENGINE: ${widget.engineLabel}',
-                        ),
-                      const SizedBox(height: 4),
-                      // Pills: wake state on the last row in a Wrap so it
-                      // flows instead of squeezing. The AIR-GAP badge is
+                      // Slim status row (build #137): the weights line,
+                      // the engine line (build #106, hidden until the
+                      // first routed turn, tappable to Cloud Models per
+                      // build #119) and the WAKE pill share one Wrap of
+                      // small muted text, so they flow instead of
+                      // stacking into five rows. The AIR-GAP badge is
                       // gone — it was a label, not a control, and the app
                       // already runs local inference by default.
                       Wrap(
-                        spacing: 6,
+                        spacing: 8,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
+                          // Weights line: what is actually loaded. Full
+                          // friendly name here — this is now the only
+                          // place the header shows the loaded model,
+                          // since the chip is gone.
+                          Text(
+                            loaded
+                                ? 'WEIGHTS: ${ModelPreflight.friendlyName(path.split('/').last)}'
+                                : 'WEIGHTS: NO MODEL LOADED',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.labelSmall
+                                ?.copyWith(
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                          ),
+                          if (widget.engineLabel != null)
+                            EngineLabel(
+                              label: 'ENGINE: ${widget.engineLabel}',
+                            ),
                           _HeaderPill(
                             label: widget.alwaysListening
                                 ? 'WAKE: ON'
@@ -2676,13 +2680,6 @@ class _ChatHeaderState extends State<_ChatHeader>
                           ),
                         ],
                       ),
-                      const SizedBox(height: 6),
-                      // Persona chip (build #122): the active persona,
-                      // emoji + name, tap to switch without leaving
-                      // chat. Same rule as the ENGINE line — a small,
-                      // self-contained public widget, so the revamp
-                      // Piece 3 header restyle can keep it as-is.
-                      const PersonaChip(),
                     ],
                   ),
                 ),
@@ -4307,7 +4304,10 @@ class ThinkingBubble extends StatefulWidget {
 }
 
 class _ThinkingBubbleState extends State<ThinkingBubble>
-    with SingleTickerProviderStateMixin {
+    // Two controllers (dots + enter/exit scale), so the multi-ticker
+    // mixin: SingleTickerProviderStateMixin asserts in debug builds
+    // when the second ticker is created (build #137).
+    with TickerProviderStateMixin {
   late final AnimationController _controller = AnimationController(
     vsync: this,
     // One full three-dot cycle. Short enough to feel like the model is
@@ -4349,62 +4349,20 @@ class _ThinkingBubbleState extends State<ThinkingBubble>
         opacity: _scaleController,
         child: Align(
           alignment: Alignment.centerLeft,
+          // Typing/processing indicator, not a bubble (build #137): the
+          // pulsing dots and the label, left-aligned with the same 18px
+          // transcript margins as the assistant text. No avatar circle,
+          // no bubble fill, no border, no shadow.
           child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
             children: [
-              Container(
-                width: 30,
-                height: 30,
-                decoration: BoxDecoration(
-                  color: AppColors.accent.withValues(alpha: 0.15),
-                  shape: BoxShape.circle,
-                  // Upstream look (build #118): thin grey border, no glow.
-                  // The faint accent fill stays, so the mark still reads as
-                  // Cypher.
-                  border: Border.all(color: scheme.outline),
-                ),
-                child: ClipOval(
-                  child: Image.asset(
-                    'assets/images/clawzilla-mark.png',
-                    width: 17,
-                    height: 17,
-                    fit: BoxFit.cover,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 18,
-                  vertical: 14,
-                ),
-                decoration: BoxDecoration(
-                  color: AppColors.aiBubbleFor(scheme.brightness),
-                  borderRadius: BorderRadius.circular(AppTheme.radiusLarge),
-                  border: Border.all(
-                    color: scheme.outlineVariant.withValues(alpha: 0.45),
-                  ),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withValues(alpha: 0.15),
-                      blurRadius: 4,
-                      offset: const Offset(0, 1),
-                    ),
-                  ],
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    _PulsingDots(animation: _controller),
-                    const SizedBox(width: 14),
-                    Text(
-                      widget.label ?? 'Thinking...',
-                      style: text.bodyMedium?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                  ],
+              _PulsingDots(animation: _controller),
+              const SizedBox(width: 14),
+              Text(
+                widget.label ?? 'Thinking...',
+                style: text.bodyMedium?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                  fontWeight: FontWeight.w500,
                 ),
               ),
             ],
@@ -4510,19 +4468,12 @@ class _ModeBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      // Clawziod look: a thin green top border frames the mode strip as a
-      // terminal panel, matching the composer's own top border above it.
-      decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surfaceContainerHighest,
-        border: Border(
-          top: BorderSide(
-            color: Theme.of(
-              context,
-            ).colorScheme.outlineVariant.withValues(alpha: 0.5),
-          ),
-        ),
-      ),
+    // Restyled in place (build #137): the container loses its
+    // surfaceContainerHighest background and top border, so the strip is
+    // transparent — the two SegmentedButtons, all six segments,
+    // callbacks, tooltips and the compact 10pt style are unchanged.
+    // Padding 8,4,8,4 kept.
+    return Padding(
       padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
       // One row, six buttons: the mode segments and the effort segments
       // sit side by side instead of stacking in two rows. Each

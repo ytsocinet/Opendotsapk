@@ -1,8 +1,8 @@
 /// One row of the chat transcript.
 ///
-/// Replaces the undifferentiated bubble that every message used to get. The two
-/// roles are separated by colour, alignment, and an avatar on the assistant
-/// side, so a long transcript can be scanned without reading it.
+/// User messages sit in a soft bubble on the right; assistant replies are
+/// plain full-width text with a quiet action row underneath, so a long
+/// transcript can be scanned without reading it.
 library;
 
 import 'package:flutter/material.dart';
@@ -10,7 +10,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../core/theme/app_theme.dart';
 import '../../core/theme/motion.dart';
 import '../../domain/models/models.dart';
 import '../providers/providers.dart';
@@ -53,7 +52,8 @@ import '../screens/browser_screen.dart';
   return (thinking: thinking, answer: answer);
 }
 
-/// Renders a single [ChatMessage] as an avatar-and-bubble row.
+/// Renders a single [ChatMessage]: a bubble for the user, plain text
+/// for the assistant.
 ///
 /// Text stays inside a [SelectableText] so long-press to copy, and the
 /// selectable-region behaviour users already rely on, is unchanged.
@@ -96,7 +96,7 @@ class _ChatMessageTileState extends ConsumerState<ChatMessageTile>
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final text = theme.textTheme;
-    final maxWidth = MediaQuery.of(context).size.width * 0.85;
+    final maxWidth = MediaQuery.of(context).size.width * 0.75;
     // Message timestamps follow the Time format setting (12-hour by
     // default); watching it here re-renders the transcript on change.
     final timeFormat =
@@ -125,20 +125,16 @@ class _ChatMessageTileState extends ConsumerState<ChatMessageTile>
     ThemeData theme,
     bool twelveHour,
   ) {
-    final bubble = _buildBubble(isUser, scheme, text, maxWidth, theme, twelveHour);
-
     if (isUser) {
-      return Align(alignment: Alignment.centerRight, child: bubble);
+      return Align(
+        alignment: Alignment.centerRight,
+        child: _buildBubble(isUser, scheme, text, maxWidth, theme, twelveHour),
+      );
     }
 
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _AssistantAvatar(),
-        const SizedBox(width: 10),
-        Flexible(child: bubble),
-      ],
-    );
+    // Assistant replies are plain full-width text — no bubble, no avatar,
+    // no name label.
+    return _buildBubble(isUser, scheme, text, maxWidth, theme, twelveHour);
   }
 
   Widget _buildBubble(
@@ -149,161 +145,71 @@ class _ChatMessageTileState extends ConsumerState<ChatMessageTile>
     ThemeData theme,
     bool twelveHour,
   ) {
-    // Split the model's reasoning out of the answer, when it is there, so
-    // the thinking gets its own collapsible box instead of running together
-    // with the answer in one bubble. For user messages (and replies with no
-    // `<think>` block) this is a no-op: thinking is empty, answer is the
-    // whole content.
+    // Split the model's reasoning out of the answer, when it is there.
+    // The thinking is never rendered: Aaron does not want to see what
+    // the model was thinking, so only the answer shows. The thinking
+    // stays in the stored message; it is just never displayed. For user
+    // messages (and replies with no `<think>` block) this is a no-op:
+    // thinking is empty, answer is the whole content.
     final split = splitThinking(widget.message.content);
 
-    // Which message, if any, is being read aloud right now. The bubble
-    // showing it swaps its replay icon for a stop icon (build #96).
+    // Which message, if any, is being read aloud right now. The action
+    // row swaps its replay icon for a stop icon (build #96).
     final speakingId = ref.watch(speakingMessageIdProvider);
     final isSpeaking = speakingId == widget.message.id;
 
+    if (!isUser) {
+      // Assistant reply: plain full-width text — no bubble, no avatar,
+      // no name label — with the quiet action row underneath.
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (split.answer.isNotEmpty)
+            MarkdownBody(
+              data: split.answer,
+              selectable: true,
+              styleSheet: MarkdownStyleSheet.fromTheme(theme).copyWith(
+                p: text.bodyLarge?.copyWith(height: 1.6),
+              ),
+              // A tapped link opens in the Browser tab. Plain words
+              // that are not a URL become a Brave Search instead.
+              onTapLink: (text, href, title) {
+                if (href == null || href.isEmpty) return;
+                ref.read(browserOpenRequestProvider.notifier).state =
+                    toBrowsableUrl(href);
+              },
+            ),
+          const SizedBox(height: 6),
+          _buildActionRow(split, isSpeaking, scheme),
+        ],
+      );
+    }
+
+    // User message: a right-aligned bubble — solid surface fill, radius
+    // 18 with a 4px bottom-end corner, max 75% width, no border, no
+    // shadow.
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       constraints: BoxConstraints(maxWidth: maxWidth),
       decoration: BoxDecoration(
-        color: isUser
-            ? AppColors.userBubbleFor(scheme.brightness)
-            : AppColors.aiBubbleFor(scheme.brightness),
-        // Upstream look (build #118): 12 px rounding and a thin grey
-        // border on both roles — no green border, no green glow. Both
-        // bubbles share one soft drop shadow for depth.
-        borderRadius: BorderRadius.circular(AppTheme.radiusMedium),
-        border: Border.all(
-          color: scheme.outlineVariant.withValues(alpha: 0.45),
+        color: scheme.surfaceContainerHigh,
+        borderRadius: const BorderRadius.only(
+          topLeft: Radius.circular(18),
+          topRight: Radius.circular(18),
+          bottomLeft: Radius.circular(18),
+          bottomRight: Radius.circular(4),
         ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.15),
-            blurRadius: 4,
-            offset: const Offset(0, 1),
-            spreadRadius: 0,
-          ),
-        ],
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (!isUser)
-            Row(
-              children: [
-                Text(
-                  'Cypher',
-                  style: text.labelMedium?.copyWith(
-                    color: AppColors.accent,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const Spacer(),
-                if (_hasTime)
-                  Text(
-                    _formatTime(
-                      widget.message.timestamp,
-                      twelveHour: twelveHour,
-                    ),
-                    style: text.labelSmall,
-                  ),
-              ],
-            ),
-          if (!isUser) const SizedBox(height: 6),
-          if (isUser)
-            SelectableText(widget.message.content, style: text.bodyLarge)
-          else
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                // The reasoning is split out of the answer above and never
-                // rendered: Aaron does not want to see what the model was
-                // thinking, so only the answer shows. The thinking stays
-                // in the stored message; it is just never displayed.
-                if (split.answer.isNotEmpty)
-                  MarkdownBody(
-                    data: split.answer,
-                    selectable: true,
-                    styleSheet: MarkdownStyleSheet.fromTheme(theme),
-                    // A tapped link opens in the Browser tab. Plain words
-                    // that are not a URL become a Brave Search instead.
-                    onTapLink: (text, href, title) {
-                      if (href == null || href.isEmpty) return;
-                      ref.read(browserOpenRequestProvider.notifier).state =
-                          toBrowsableUrl(href);
-                    },
-                  ),
-                const SizedBox(height: 6),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      // Replay / stop (build #96): re-read this answer
-                      // through the same TTS path as the automatic
-                      // speak-after-reply. Hidden on the live tile — the
-                      // reply is still streaming, so there is no complete
-                      // answer to replay yet — and on empty answers.
-                      // While this bubble is the one speaking, the icon
-                      // becomes a stop button on the same path as the
-                      // stop-voice button in the chat header.
-                      if (!_isLive && _speakText.isNotEmpty)
-                        Tooltip(
-                          message:
-                              isSpeaking ? 'Stop voice' : 'Replay answer',
-                          child: InkWell(
-                            borderRadius: BorderRadius.circular(6),
-                            onTap: isSpeaking
-                                ? _stopSpeaking
-                                : _replayAnswer,
-                            child: Padding(
-                              padding: const EdgeInsets.all(4),
-                              child: Icon(
-                                isSpeaking
-                                    ? Icons.stop_rounded
-                                    : Icons.replay_rounded,
-                                size: 14,
-                                color: isSpeaking ? scheme.error : null,
-                              ),
-                            ),
-                          ),
-                        ),
-                      InkWell(
-                        borderRadius: BorderRadius.circular(6),
-                        onTap: () async {
-                          // Copy the answer, not the reasoning — that is the
-                          // part the user wants to keep or share. Falls back to
-                          // the full content when the answer is empty (a reply
-                          // stopped mid-thought).
-                          await Clipboard.setData(
-                            ClipboardData(
-                              text: split.answer.isNotEmpty
-                                  ? split.answer
-                                  : widget.message.content,
-                            ),
-                          );
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context)
-                              ..hideCurrentSnackBar()
-                              ..showSnackBar(
-                                const SnackBar(
-                                  content: Text('Copied to clipboard'),
-                                ),
-                              );
-                          }
-                        },
-                        child: const Padding(
-                          padding: EdgeInsets.all(4),
-                          child: Icon(Icons.copy_rounded, size: 14),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          if (isUser && _hasTime) ...[
+          SelectableText(
+            widget.message.content,
+            style: text.bodyLarge?.copyWith(height: 1.6),
+          ),
+          if (_hasTime) ...[
             const SizedBox(height: 5),
             Align(
               alignment: Alignment.centerRight,
@@ -312,17 +218,96 @@ class _ChatMessageTileState extends ConsumerState<ChatMessageTile>
                   widget.message.timestamp,
                   twelveHour: twelveHour,
                 ),
-                // The user bubble is a strong green in dark mode (white
-                // timestamp reads on it) and a pale tint in light mode
-                // (white would vanish — the muted text colour reads).
+                // The bubble is a surface colour in both modes now, so
+                // the muted text colour reads in both.
                 style: text.labelSmall?.copyWith(
-                  color: theme.brightness == Brightness.light
-                      ? scheme.onSurfaceVariant
-                      : Colors.white70,
+                  color: scheme.onSurfaceVariant,
                 ),
               ),
             ),
           ],
+        ],
+      ),
+    );
+  }
+
+  /// The quiet action row under an assistant reply: replay/stop voice
+  /// plus copy. Small muted icons, left-aligned, no chrome behind them.
+  /// There is no retry/regenerate or share function anywhere in the app
+  /// to wire (build #137), so the row ships with the existing actions
+  /// only — no invented buttons.
+  Widget _buildActionRow(
+    ({String thinking, String answer}) split,
+    bool isSpeaking,
+    ColorScheme scheme,
+  ) {
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // Replay / stop (build #96): re-read this answer
+          // through the same TTS path as the automatic
+          // speak-after-reply. Hidden on the live tile — the
+          // reply is still streaming, so there is no complete
+          // answer to replay yet — and on empty answers.
+          // While this tile is the one speaking, the icon
+          // becomes a stop button on the same path as the
+          // stop-voice button in the chat header.
+          if (!_isLive && _speakText.isNotEmpty)
+            Tooltip(
+              message: isSpeaking ? 'Stop voice' : 'Replay answer',
+              child: InkWell(
+                borderRadius: BorderRadius.circular(6),
+                onTap: isSpeaking ? _stopSpeaking : _replayAnswer,
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: Icon(
+                    isSpeaking ? Icons.stop_rounded : Icons.replay_rounded,
+                    size: 14,
+                    color: isSpeaking
+                        ? scheme.error
+                        : scheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ),
+          Tooltip(
+            message: 'Copy',
+            child: InkWell(
+              borderRadius: BorderRadius.circular(6),
+              onTap: () async {
+                // Copy the answer, not the reasoning — that is the
+                // part the user wants to keep or share. Falls back to
+                // the full content when the answer is empty (a reply
+                // stopped mid-thought).
+                await Clipboard.setData(
+                  ClipboardData(
+                    text: split.answer.isNotEmpty
+                        ? split.answer
+                        : widget.message.content,
+                  ),
+                );
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context)
+                    ..hideCurrentSnackBar()
+                    ..showSnackBar(
+                      const SnackBar(
+                        content: Text('Copied to clipboard'),
+                      ),
+                    );
+                }
+              },
+              child: Padding(
+                padding: const EdgeInsets.all(4),
+                child: Icon(
+                  Icons.copy_rounded,
+                  size: 14,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -397,65 +382,5 @@ class _ChatMessageTileState extends ConsumerState<ChatMessageTile>
     final hour12 = at.hour % 12 == 0 ? 12 : at.hour % 12;
     final ampm = at.hour < 12 ? 'AM' : 'PM';
     return '$hour12:${two(at.minute)} $ampm';
-  }
-}
-
-/// The assistant's leading glyph.
-///
-/// Small, low-contrast, and green: it marks authorship without turning every
-/// reply into an avatar that competes with the text.
-///
-/// [theme] is passed through from [_buildMessage] so MarkdownStyleSheet can
-/// read the app's colour tokens instead of inventing its own defaults.
-class _AssistantAvatar extends StatefulWidget {
-  @override
-  State<_AssistantAvatar> createState() => _AssistantAvatarState();
-}
-
-class _AssistantAvatarState extends State<_AssistantAvatar>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _pulseController = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 2000),
-  )..repeat(reverse: true);
-
-  @override
-  void dispose() {
-    _pulseController.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _pulseController,
-      builder: (context, child) {
-        return Container(
-          width: 30,
-          height: 30,
-          decoration: BoxDecoration(
-            // The fill breathes gently with the pulse controller (the old
-            // green glow is gone with build #118); the border stays grey.
-            color: AppColors.accent.withValues(
-              alpha: 0.12 + (0.03 * _pulseController.value),
-            ),
-            shape: BoxShape.circle,
-            // Upstream look (build #118): thin grey border, no green glow.
-            // The faint accent fill stays, so the mark still reads as Cypher.
-            border: Border.all(
-              color: Theme.of(context).colorScheme.outline,
-            ),
-          ),
-          child: ClipOval(
-            child: Image.asset(
-              'assets/images/clawzilla-mark.png',
-              width: 16,
-              height: 16,
-              fit: BoxFit.cover,
-            ),
-          ),
-        );
-      },
-    );
   }
 }

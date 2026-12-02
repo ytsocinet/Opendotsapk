@@ -115,7 +115,7 @@ void main() {
           (widget.decoration as BoxDecoration).color == fill,
     );
 
-    testWidgets('user bubble is the pale brand tint, AI bubble near-white', (
+    testWidgets('user bubble is the surface fill, assistant has no bubble', (
       tester,
     ) async {
       final container = containerWith();
@@ -134,18 +134,25 @@ void main() {
       );
       await pumpTiles(tester, container, [user, assistant]);
 
-      // Light fills — not the dark slabs (lightness 0.10/0.36), which
-      // would be unreadable dark blobs on the white page.
+      // Build #137: the assistant reply is plain text — no bubble
+      // container at all — and the user bubble is the theme's surface
+      // fill, not a brand tint, in either mode.
+      expect(
+        bubbleWith(AppTheme.light.colorScheme.surfaceContainerHigh),
+        findsOneWidget,
+      );
       expect(
         bubbleWith(AppColors.userBubbleFor(Brightness.light)),
-        findsOneWidget,
+        findsNothing,
       );
       expect(
         bubbleWith(AppColors.aiBubbleFor(Brightness.light)),
-        findsOneWidget,
+        findsNothing,
       );
-      expect(bubbleWith(AppColors.userBubble), findsNothing);
-      expect(bubbleWith(AppColors.aiBubble), findsNothing);
+      expect(
+        bubbleWith(AppColors.aiBubbleFor(Brightness.dark)),
+        findsNothing,
+      );
     });
 
     testWidgets('the user timestamp is dark text on the pale bubble', (
@@ -161,9 +168,9 @@ void main() {
       );
       await pumpTiles(tester, container, [user]);
 
-      // In dark mode the timestamp is white70 on the strong green
-      // bubble; in light mode that white would vanish on the pale tint,
-      // so it must be the theme's muted text colour instead.
+      // Build #137: the bubble is a surface colour in both modes now,
+      // so the timestamp is the theme's muted text colour in both —
+      // the old dark-mode white70 branch is gone.
       final time = tester.widget<Text>(find.text('2:30 PM'));
       expect(
         time.style?.color,
@@ -187,7 +194,7 @@ void main() {
       expect(find.textContaining('void main'), findsWidgets);
     });
 
-    testWidgets('dark mode still renders the dark fills (control)', (
+    testWidgets('dark mode uses the surface fill too (control)', (
       tester,
     ) async {
       final container = containerWith();
@@ -200,7 +207,16 @@ void main() {
       );
       await pumpTiles(tester, container, [user], mode: ThemeMode.dark);
 
-      expect(bubbleWith(AppColors.userBubble), findsOneWidget);
+      // Same restyle in dark mode: the surface fill, not the old dark
+      // brand-tint bubble.
+      expect(
+        bubbleWith(AppTheme.dark.colorScheme.surfaceContainerHigh),
+        findsOneWidget,
+      );
+      expect(
+        bubbleWith(AppColors.userBubbleFor(Brightness.dark)),
+        findsNothing,
+      );
       expect(
         bubbleWith(AppColors.userBubbleFor(Brightness.light)),
         findsNothing,

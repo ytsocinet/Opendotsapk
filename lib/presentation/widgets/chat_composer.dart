@@ -9,7 +9,6 @@ library;
 
 import 'package:flutter/material.dart';
 
-import '../../core/theme/app_theme.dart';
 import '../../core/theme/motion.dart';
 
 /// The raised composer at the bottom of the chat screen.
@@ -113,23 +112,15 @@ class _ChatComposerState extends State<ChatComposer>
     return AnimatedBuilder(
       animation: _focusController,
       builder: (context, child) {
-        final borderWidth = 1.5 + (_focusController.value * 1.5);
+        // The pill's shadow deepens slightly on focus — the only focus
+        // cue left now that the outer top border is gone (build #137).
+        final shadowAlpha = 0.15 + (_focusController.value * 0.07);
 
         return Container(
+          // No outer top border any more (build #137): the bar
+          // background is transparent and the composer is a single pill.
+          color: Colors.transparent,
           padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
-          decoration: BoxDecoration(
-            color: scheme.surfaceContainerHighest,
-            // Upstream look (build #118): the top border stays grey when
-            // focused — it only thickens — and the green focus glow is gone.
-            border: Border(
-              top: BorderSide(
-                color: widget.focusNode.hasFocus
-                    ? scheme.outline
-                    : scheme.outlineVariant.withValues(alpha: 0.5),
-                width: borderWidth,
-              ),
-            ),
-          ),
           // No bottom inset here: the chat screen wraps the composer and
           // the mode bar below it in one SafeArea, so the inset is applied
           // once, under the mode bar, instead of twice.
@@ -142,34 +133,36 @@ class _ChatComposerState extends State<ChatComposer>
                 final hasText = widget.controller.text.trim().isNotEmpty;
                 final canSend = hasText && !widget.isGenerating;
 
-                return Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    _BarButton(
-                      icon: Icons.add_photo_alternate_outlined,
-                      tooltip: widget.imageTooltip,
-                      onPressed: widget.onAttachImage,
-                    ),
-                    _BarButton(
-                      icon: Icons.attach_file,
-                      tooltip: widget.documentTooltip,
-                      onPressed: widget.onAttachDocument,
-                    ),
-                    Expanded(
-                      // Clawziod look: the text field sits in its own
-                      // bordered terminal box, so the composer reads as a
-                      // prompt, not a bare row.
-                      child: Container(
-                        decoration: BoxDecoration(
-                          color: scheme.surface,
-                          borderRadius: BorderRadius.circular(
-                            AppTheme.radiusMedium,
-                          ),
-                          border: Border.all(
-                            color: scheme.primary.withValues(alpha: 0.28),
-                          ),
-                        ),
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                return Container(
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(26),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: shadowAlpha),
+                        blurRadius: 8,
+                        offset: const Offset(0, 2),
+                      ),
+                    ],
+                  ),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 4,
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      _BarButton(
+                        icon: Icons.add_photo_alternate_outlined,
+                        tooltip: widget.imageTooltip,
+                        onPressed: widget.onAttachImage,
+                      ),
+                      _BarButton(
+                        icon: Icons.attach_file,
+                        tooltip: widget.documentTooltip,
+                        onPressed: widget.onAttachDocument,
+                      ),
+                      Expanded(
                         child: ConstrainedBox(
                           constraints: const BoxConstraints(maxHeight: 132),
                           child: TextField(
@@ -180,11 +173,11 @@ class _ChatComposerState extends State<ChatComposer>
                             textInputAction: TextInputAction.send,
                             onSubmitted: widget.onSend,
                             style: Theme.of(context).textTheme.bodyMedium,
-                            decoration: InputDecoration(
+                            decoration: const InputDecoration(
                               hintText: 'Ask Cypher…',
                               filled: false,
                               isDense: true,
-                              contentPadding: const EdgeInsets.symmetric(
+                              contentPadding: EdgeInsets.symmetric(
                                 horizontal: 8,
                                 vertical: 6,
                               ),
@@ -195,26 +188,26 @@ class _ChatComposerState extends State<ChatComposer>
                           ),
                         ),
                       ),
-                    ),
-                    _BarButton(
-                      icon: Icons.mic,
-                      tooltip: widget.isListening
-                          ? 'Listening… Tap to stop'
-                          : 'Dictate',
-                      isActive: widget.isListening,
-                      onPressed: widget.isListening
-                          ? (widget.onStopVoice ?? widget.onVoice)
-                          : widget.onVoice,
-                    ),
-                    const SizedBox(width: 4),
-                    _SendStopButton(
-                      isGenerating: widget.isGenerating,
-                      enabled: canSend,
-                      onSend: widget.onSend,
-                      onStop: widget.onStop,
-                      pulseController: _sendPulseController,
-                    ),
-                  ],
+                      _BarButton(
+                        icon: Icons.mic,
+                        tooltip: widget.isListening
+                            ? 'Listening… Tap to stop'
+                            : 'Dictate',
+                        isActive: widget.isListening,
+                        onPressed: widget.isListening
+                            ? (widget.onStopVoice ?? widget.onVoice)
+                            : widget.onVoice,
+                      ),
+                      const SizedBox(width: 4),
+                      _SendStopButton(
+                        isGenerating: widget.isGenerating,
+                        enabled: canSend,
+                        onSend: widget.onSend,
+                        onStop: widget.onStop,
+                        pulseController: _sendPulseController,
+                      ),
+                    ],
+                  ),
                 );
               },
             ),
@@ -473,7 +466,7 @@ class _SendStopButtonState extends State<_SendStopButton>
                     )
                   : _RoundButton(
                       key: const ValueKey('send'),
-                      icon: Icons.send,
+                      icon: Icons.arrow_upward,
                       tooltip: 'Send',
                       // Low contrast when there is nothing to send, rather than
                       // hidden: the slot stays put so the composer does not reflow
