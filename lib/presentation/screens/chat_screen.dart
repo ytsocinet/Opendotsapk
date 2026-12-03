@@ -27,6 +27,7 @@ import '../../core/utils/text_utils.dart';
 import '../../core/utils/turn_builder.dart';
 import '../../core/utils/system_prompt.dart';
 import '../../data/services/assistant_launch.dart';
+import '../../data/services/browser_driver.dart';
 import '../../data/services/document_service.dart';
 import '../../data/services/gpu_service.dart';
 import '../../data/services/cloud_service.dart';
@@ -40,6 +41,7 @@ import '../../data/services/router_service.dart';
 import '../../data/services/storage_models_store.dart';
 import '../../data/services/background_task_service.dart';
 import '../../data/services/wake_service.dart';
+import '../../data/tools/browser_task.dart';
 import '../../data/tools/tool_registry.dart';
 import '../../data/tools/tool_permission_store.dart';
 import '../widgets/biometric_gate.dart';
@@ -193,6 +195,17 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   /// here and are flushed on a timer.
   String _pendingTokens = '';
   Timer? _flushTimer;
+
+  /// Length of [_currentResponse] when the in-flight cloud stream
+  /// started (build #138).
+  ///
+  /// A browser-task loop keeps its progress trail in the bubble while
+  /// the next reply streams, so the raw "does this reply look like a
+  /// tool call" check in [_bufferToken] must look only at the text
+  /// streamed since the trail — otherwise a reply that starts with a
+  /// tool-call fence would stream its JSON into the bubble after the
+  /// trail. Zero outside the loop, which is exactly the old behaviour.
+  int _streamBaseLength = 0;
 
   /// When the in-flight reply started, so its bubble shows a stable clock
   /// instead of one that creeps forward with every rebuild.
@@ -1491,113 +1504,78 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       // Allow runs.
       final call = parseToolCall(_currentResponse);
       if (call != null && !_stopRequested) {
-        final registry = ref.read(toolRegistryProvider);
-        // Build #124, same as the local path: fill a dropped
-        // generate_on_site "prompt" from Aaron's own words before the
-        // Ask gate, so the dialog shows the filled prompt. Any other
-        // tool's params pass through untouched.
-        final resolved = ToolRegistry.resolveGenerateCallParams(
-          tool: call.tool,
-          params: call.params,
-          triggeringMessage: userMessage.content,
-          priorUserMessages: [
-            for (final m in priorHistory)
-              if (m.role == 'user') m.content,
-          ],
-        );
-        final resolvedParams = resolved.params;
-        final promptWasFilled = resolved.promptWasFilled;
-        final permission = ref
-            .read(toolPermissionsProvider.notifier)
-            .getPermission(call.tool);
-        final gate = ToolRegistry.decideCloudCall(call.tool, permission);
-        if (gate != CloudToolDecision.notAllowed) {
-          ToolResult result;
-          switch (gate) {
-            case CloudToolDecision.refuseBlocked:
-              result = ToolResult.failed(
-                '"${call.tool}" is blocked in Settings → Tools. Switch '
-                'it to Ask or Allow to let Cypher use it.',
-              );
-            case CloudToolDecision.ask:
-              // Build #124: when the prompt was auto-filled, the dialog
-              // says so — Aaron sees his own words as the prompt and
-              // knows the model dropped it.
-              var note = await _cloudConfirmNote(call.tool, resolvedParams);
-              if (promptWasFilled && note != null) {
-                note = '$note\nPrompt filled from your earlier message.';
-              }
-              final approved = await _confirmToolCall(
-                call.tool,
-                resolvedParams,
-                note: note,
-              );
-              result = approved
-                  ? await registry.executeTool(
-                      toolName: call.tool,
-                      params: resolvedParams,
-                    )
-                  : ToolResult.failed(
-                      'You declined to run "${call.tool}".',
-                    );
-            case CloudToolDecision.run:
-              result = await registry.executeTool(
-                toolName: call.tool,
-                params: resolvedParams,
-              );
-            case CloudToolDecision.notAllowed:
-              // Guarded by the `if` above; unreachable.
-              result = ToolResult.failed('Tool not allowed on cloud turns.');
-          }
-          // Build #115 audit trail, same as the live path (#114): every
-          // tool call this path runs — or refuses — is recorded, so an
-          // SMS sent or an app opened from a cloud turn leaves a trace.
-          // The write is fire-and-forget: logging must never break the
-          // turn.
-          unawaited(
-            ToolRegistry.logToolCall(
-              toolName: call.tool,
-              params: resolvedParams,
-              result: result,
-              permissionLevel: permission.wire,
-            ),
-          );
-          // Build #100, same as the local path: a file Cypher just wrote
-          // becomes the open file in the IDE, so the next turn reads it
-          // back and Cypher can pick the code up where it left off. The
-          // chip shows it as soon as the setting lands.
-          final written = IdeFile.activeFileAfterWrite(
-            toolName: call.tool,
-            success: result.isSuccess,
-            data: result.data,
-          );
-          if (written != null) {
-            await ref
-                .read(settingsProvider.notifier)
-                .updateSetting('last_ide_file', written);
-          }
-          // Clear the tool JSON out of the bubble before the answer streams.
-          _pendingTokens = '';
-          _flushTimer?.cancel();
-          _flushTimer = null;
-          if (mounted) {
-            setState(() => _currentResponse = '');
-          }
-          final followUp = await _buildRequest(
-            message:
-                'The tool "${call.tool}" returned:\n${TextUtils.ellipsize(result.toJson(), 2000)}\n'
-                'Answer the user briefly based on this result. Do not call another tool — answer directly in plain text.',
-            priorHistory: [...priorHistory, userMessage],
-            // No tools section: this turn answers, it does not act.
-          );
-          await _streamCloudReply(
+        // Build #138 (Piece C): a browser tool starts the bounded
+        // browser-task loop instead of the single round below — the loop
+        // owns the first step too, including its Ask gate.
+        if (isBrowserTaskTool(call.tool)) {
+          await _runBrowserTask(
             cloud: cloud,
             provider: provider,
             modelId: decision.modelId,
-            messages: _cloudMessages(followUp),
-            imagesB64: const [],
+            priorHistory: priorHistory,
+            userMessage: userMessage,
+            firstCall: call,
+            toolsSection: cloudTools,
           );
-          _flushNow();
+        } else {
+          // Build #124, same as the local path: fill a dropped
+          // generate_on_site "prompt" from Aaron's own words before the
+          // Ask gate, so the dialog shows the filled prompt. Any other
+          // tool's params pass through untouched.
+          final resolved = ToolRegistry.resolveGenerateCallParams(
+            tool: call.tool,
+            params: call.params,
+            triggeringMessage: userMessage.content,
+            priorUserMessages: [
+              for (final m in priorHistory)
+                if (m.role == 'user') m.content,
+            ],
+          );
+          final resolvedParams = resolved.params;
+          final promptWasFilled = resolved.promptWasFilled;
+          final result = await _runGatedCloudTool(
+            tool: call.tool,
+            params: resolvedParams,
+            promptWasFilled: promptWasFilled,
+          );
+          if (result != null) {
+            // Build #100, same as the local path: a file Cypher just wrote
+            // becomes the open file in the IDE, so the next turn reads it
+            // back and Cypher can pick the code up where it left off. The
+            // chip shows it as soon as the setting lands.
+            final written = IdeFile.activeFileAfterWrite(
+              toolName: call.tool,
+              success: result.isSuccess,
+              data: result.data,
+            );
+            if (written != null) {
+              await ref
+                  .read(settingsProvider.notifier)
+                  .updateSetting('last_ide_file', written);
+            }
+            // Clear the tool JSON out of the bubble before the answer streams.
+            _pendingTokens = '';
+            _flushTimer?.cancel();
+            _flushTimer = null;
+            if (mounted) {
+              setState(() => _currentResponse = '');
+            }
+            final followUp = await _buildRequest(
+              message:
+                  'The tool "${call.tool}" returned:\n${TextUtils.ellipsize(result.toJson(), 2000)}\n'
+                  'Answer the user briefly based on this result. Do not call another tool — answer directly in plain text.',
+              priorHistory: [...priorHistory, userMessage],
+              // No tools section: this turn answers, it does not act.
+            );
+            await _streamCloudReply(
+              cloud: cloud,
+              provider: provider,
+              modelId: decision.modelId,
+              messages: _cloudMessages(followUp),
+              imagesB64: const [],
+            );
+            _flushNow();
+          }
         }
       }
 
@@ -1626,6 +1604,289 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         // reading earlier messages while it generated.
         _scrollToBottom(force: true);
       }
+    }
+  }
+
+  /// Runs one cloud tool call through the stored per-tool permission —
+  /// Block refuses without running, Ask shows the confirmation dialog,
+  /// Allow runs — then audit-logs it (build #115).
+  ///
+  /// Build #138: extracted from [_sendViaCloud]'s single-round block so
+  /// the browser-task loop can run the same gate per step instead of
+  /// duplicating it. Returns null when the tool may not run on a cloud
+  /// turn at all ([CloudToolDecision.notAllowed]); the caller then skips
+  /// the follow-up and leaves the reply as-is, exactly as the old
+  /// `if (gate != notAllowed)` did. [maxResultChars] truncates the
+  /// logged result — the loop passes one so a full page snapshot does
+  /// not flood the activity log; the single-round path logs whole.
+  Future<ToolResult?> _runGatedCloudTool({
+    required String tool,
+    required Map<String, dynamic> params,
+    bool promptWasFilled = false,
+    int? maxResultChars,
+  }) async {
+    final permission =
+        ref.read(toolPermissionsProvider.notifier).getPermission(tool);
+    final gate = ToolRegistry.decideCloudCall(tool, permission);
+    if (gate == CloudToolDecision.notAllowed) return null;
+    final ToolResult result;
+    switch (gate) {
+      case CloudToolDecision.refuseBlocked:
+        result = ToolResult.failed(
+          '"$tool" is blocked in Settings → Tools. Switch '
+          'it to Ask or Allow to let Cypher use it.',
+        );
+      case CloudToolDecision.ask:
+        // Build #124: when the prompt was auto-filled, the dialog says
+        // so — Aaron sees his own words as the prompt and knows the
+        // model dropped it.
+        var note = await _cloudConfirmNote(tool, params);
+        if (promptWasFilled && note != null) {
+          note = '$note\nPrompt filled from your earlier message.';
+        }
+        final approved = await _confirmToolCall(tool, params, note: note);
+        result = approved
+            ? await ref.read(toolRegistryProvider).executeTool(
+                  toolName: tool,
+                  params: params,
+                )
+            : ToolResult.failed('You declined to run "$tool".');
+      case CloudToolDecision.run:
+        result = await ref.read(toolRegistryProvider).executeTool(
+              toolName: tool,
+              params: params,
+            );
+      case CloudToolDecision.notAllowed:
+        // Guarded by the early return above; unreachable.
+        result = ToolResult.failed('Tool not allowed on cloud turns.');
+    }
+    // Build #115 audit trail, same as the live path (#114): every tool
+    // call this path runs — or refuses — is recorded, so an SMS sent or
+    // an app opened from a cloud turn leaves a trace. The write is
+    // fire-and-forget: logging must never break the turn.
+    unawaited(
+      ToolRegistry.logToolCall(
+        toolName: tool,
+        params: params,
+        result: result,
+        permissionLevel: permission.wire,
+        maxResultChars: maxResultChars,
+      ),
+    );
+    return result;
+  }
+
+  /// The Piece C browser-task loop (build #138, plan §4).
+  ///
+  /// Entered from [_sendViaCloud] when the first reply parses to a
+  /// browser tool. Bounded at [browserTaskMaxSteps] steps; each step is
+  /// gate → execute → snapshot → feed back whole, through the loop's
+  /// own follow-up builder — the single-round builders ellipsize tool
+  /// results to 2,000 chars, which would cut a snapshot in half. Only
+  /// the latest snapshot is carried; older ones drop out, and a
+  /// one-line-per-step trail is what the final answer is built from.
+  /// The loop ends when the model answers in plain text, the cap hits,
+  /// the same action repeats with no page change, a step fails twice in
+  /// a row, Aaron taps Stop, or a cloud stream errors. Intermediate
+  /// steps are never spoken — the bubble shows the trail live, and only
+  /// the final answer left in [_currentResponse] goes through
+  /// [_finishAssistantMessage]. The local path keeps its single tool
+  /// round; this loop is cloud-only.
+  Future<void> _runBrowserTask({
+    required CloudService cloud,
+    required CloudProvider provider,
+    required String modelId,
+    required List<ChatMessage> priorHistory,
+    required ChatMessage userMessage,
+    required ({String tool, Map<String, dynamic> params}) firstCall,
+    required String toolsSection,
+  }) async {
+    final trail = <String>[];
+    String? prevActionKey;
+    String? prevFingerprint;
+    var consecutiveFailures = 0;
+    BrowserTaskEndReason? endReason;
+    String? streamError;
+
+    var tool = firstCall.tool;
+    var params = firstCall.params;
+
+    try {
+      for (var step = 1; step <= browserTaskMaxSteps; step++) {
+        if (_stopRequested || !mounted) {
+          endReason = BrowserTaskEndReason.stopped;
+          break;
+        }
+        // Clear the previous reply's JSON out of the bubble before the
+        // step runs, so the bubble holds the trail only.
+        _pendingTokens = '';
+        _flushTimer?.cancel();
+        _flushTimer = null;
+        if (mounted) {
+          setState(() => _currentResponse = formatBrowserTrail(trail));
+        }
+
+        // Gate (Ask dialog when Ask) → execute → audit-log with the
+        // result truncated, so a full snapshot does not flood the log.
+        ToolResult? result;
+        try {
+          result = await _runGatedCloudTool(
+            tool: tool,
+            params: params,
+            maxResultChars: 2000,
+          );
+        } catch (e) {
+          result = ToolResult.failed('Could not run "$tool": $e');
+        }
+        if (result == null) {
+          endReason = BrowserTaskEndReason.notAllowed;
+          break;
+        }
+
+        // Fresh page state for the trail, the next follow-up, and stuck
+        // detection. Best effort — a snapshot that cannot be read does
+        // not undo the step.
+        BrowserSnapshot? snapshot;
+        try {
+          snapshot = await BrowserDriver.instance.snapshotPage(
+            step: step,
+            totalSteps: browserTaskMaxSteps,
+          );
+        } catch (_) {
+          snapshot = null;
+        }
+
+        final actionKey = browserActionKey(tool, params);
+        final fingerprint = snapshot?.fingerprint;
+        final action = describeBrowserAction(tool, params, result);
+        final outcome = browserStepOutcome(
+          result: result,
+          snapshotTitle: snapshot?.title,
+          snapshotUrl: snapshot?.url,
+        );
+        trail.add(
+          browserTrailLine(
+            step: step,
+            totalSteps: browserTaskMaxSteps,
+            action: action,
+            outcome: outcome,
+          ),
+        );
+        if (mounted) {
+          setState(() => _currentResponse = formatBrowserTrail(trail));
+        }
+
+        // Stuck detection (plan §4): the same action twice in a row
+        // with no page change, or a step failing twice in a row.
+        if (isRepeatWithNoChange(
+          prevActionKey: prevActionKey,
+          actionKey: actionKey,
+          prevFingerprint: prevFingerprint,
+          fingerprint: fingerprint,
+        )) {
+          endReason = BrowserTaskEndReason.stuckRepeat;
+          break;
+        }
+        prevActionKey = actionKey;
+        prevFingerprint = fingerprint;
+        if (result.isSuccess) {
+          consecutiveFailures = 0;
+        } else {
+          consecutiveFailures++;
+          if (isStuckOnFailures(consecutiveFailures)) {
+            endReason = BrowserTaskEndReason.stuckFailure;
+            break;
+          }
+        }
+
+        if (step >= browserTaskMaxSteps) {
+          endReason = BrowserTaskEndReason.stepCap;
+          break;
+        }
+
+        // Feed the step back whole — result plus the fresh snapshot —
+        // and stream the next decision. Only the latest snapshot is
+        // carried; the trail is the working memory.
+        final followUp = await _buildRequest(
+          message: buildBrowserLoopFollowUp(
+            originalRequest: userMessage.content,
+            step: step,
+            totalSteps: browserTaskMaxSteps,
+            tool: tool,
+            resultText: result.toJson(),
+            snapshotText:
+                tool == 'browser_navigate' || tool == 'browser_snapshot'
+                    ? null
+                    : snapshot?.format(),
+            trail: trail,
+          ),
+          priorHistory: [...priorHistory, userMessage],
+          toolsSection: toolsSection,
+        );
+        try {
+          await _streamCloudReply(
+            cloud: cloud,
+            provider: provider,
+            modelId: modelId,
+            messages: _cloudMessages(followUp),
+            imagesB64: const [],
+            streamBaseLength: formatBrowserTrail(trail).length,
+          );
+        } catch (e) {
+          // A cloud-stream error mid-loop (60 s inactivity timeout, a
+          // rate-limit error) ends the run with a plain message, not a
+          // silent spin (plan §5/§6).
+          endReason = BrowserTaskEndReason.streamError;
+          streamError = '$e';
+          break;
+        }
+        _flushNow();
+        if (_stopRequested || !mounted) {
+          endReason = BrowserTaskEndReason.stopped;
+          break;
+        }
+
+        // The streamed reply sits after the trail in the bubble; the
+        // trail is the prefix. A plain-text reply is the final answer.
+        final trailText = formatBrowserTrail(trail);
+        final reply = _currentResponse.length >= trailText.length
+            ? _currentResponse.substring(trailText.length).trim()
+            : _currentResponse.trim();
+        final next = parseToolCall(reply);
+        if (next == null) {
+          // The model answered: the trail was live progress only, so
+          // the transcript keeps the final answer — and TTS speaks
+          // only that, never the step lines. The trail itself is in
+          // the activity log, one entry per step.
+          _currentResponse = _stripSpecialTokens(reply);
+          if (mounted) {
+            setState(() {});
+          }
+          return;
+        }
+        if (!isBrowserTaskTool(next.tool)) {
+          endReason = BrowserTaskEndReason.nonBrowserTool;
+          break;
+        }
+        tool = next.tool;
+        params = next.params;
+      }
+    } finally {
+      _streamBaseLength = 0;
+    }
+
+    // The model did not answer: compose the closing from the trail.
+    final closing = composeBrowserTaskClosing(
+      reason: endReason ?? BrowserTaskEndReason.stepCap,
+      trail: trail,
+      detail: streamError,
+    );
+    _pendingTokens = '';
+    _flushTimer?.cancel();
+    _flushTimer = null;
+    _currentResponse = closing;
+    if (mounted) {
+      setState(() {});
     }
   }
 
@@ -1662,9 +1923,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     required String modelId,
     required List<Map<String, String>> messages,
     required List<String> imagesB64,
+    // Build #138: length of [_currentResponse] when this stream starts,
+    // so [_bufferToken] can tell streamed tokens apart from a
+    // browser-task progress trail already in the bubble. Zero (the
+    // default) is the old behaviour — the whole bubble is the reply.
+    int streamBaseLength = 0,
   }) async {
     final completer = Completer<void>();
     _cloudCompleter = completer;
+    _streamBaseLength = streamBaseLength;
     _cloudSub = cloud
         .stream(
           provider: provider,
@@ -2059,7 +2326,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     // ```json fence or a bare object at the start), keep its tokens out
     // of the bubble. If the turn ends with no tool call, the final flush
     // still shows the whole reply, so nothing is ever lost.
-    final soFar = (_currentResponse + _pendingTokens).trimLeft();
+    // Build #138: the check looks only at the text streamed since this
+    // stream started (see [_streamBaseLength]) — a browser-task loop
+    // keeps its progress trail ahead of the reply in the bubble, and
+    // the trail must not mask a tool-call fence behind it.
+    final freshStart = _streamBaseLength <= _currentResponse.length
+        ? _streamBaseLength
+        : 0;
+    final soFar =
+        (_currentResponse.substring(freshStart) + _pendingTokens).trimLeft();
     if (soFar.startsWith('```json') ||
         soFar.startsWith('```tool') ||
         soFar.startsWith('{')) {

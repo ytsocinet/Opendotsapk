@@ -38,6 +38,7 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../core/utils/json_extract.dart';
+import '../../core/utils/text_utils.dart';
 import '../../core/utils/log.dart';
 import '../../domain/models/tool_result.dart';
 import '../services/browser_driver.dart';
@@ -1170,18 +1171,29 @@ class ToolRegistry {
   /// the shared one for callers that run tools directly (the chat
   /// screen). Logging must never break the user's request, so a failure
   /// here is swallowed after one warning.
+  /// Records one tool call in the activity log (fire-and-forget: a
+  /// logging failure must never break the turn).
+  ///
+  /// Build #138: [maxResultChars] truncates the logged result — the
+  /// browser-task loop passes one, so a full page snapshot does not
+  /// flood the log with one entry per step. Callers that pass nothing
+  /// log whole, as before.
   static Future<void> logToolCall({
     required String toolName,
     required Map<String, dynamic> params,
     required ToolResult result,
     required String permissionLevel,
+    int? maxResultChars,
   }) async {
     try {
+      final resultJson = result.toJson();
       await DatabaseHelper.instance.insertActivityLog(
         id: const Uuid().v4(),
         toolName: toolName,
         params: jsonEncode(params),
-        result: result.toJson(),
+        result: maxResultChars == null
+            ? resultJson
+            : TextUtils.ellipsize(resultJson, maxResultChars),
         status: result.status.wire,
         timestamp: DateTime.now().millisecondsSinceEpoch,
         permissionLevel: permissionLevel,
