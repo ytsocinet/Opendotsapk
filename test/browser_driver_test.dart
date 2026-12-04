@@ -305,6 +305,15 @@ class ScriptedAgentPage {
   /// When false, fills report back an unchanged value.
   bool fillSticks = true;
 
+  /// Page-block model (build #139): what the page shows for the
+  /// `_pageBlocksJs` probe. The fake answers the outcome, not the
+  /// page's DOM — the JS's own text/regex matching runs in the page,
+  /// not here, the same way the snapshot's viewport filter does.
+  bool hasPasswordField = false;
+  bool hasCaptchaFrame = false;
+  bool hasCaptchaText = false;
+  bool hasPaywallText = false;
+
   List<ScriptedAgentElement> elements = [
     ScriptedAgentElement(kind: 'heading', label: 'Fake Store'),
     ScriptedAgentElement(kind: 'input', label: 'Email address'),
@@ -322,6 +331,15 @@ class ScriptedAgentPage {
   int? filledRef;
 
   String answer(String script) {
+    // Page blocks (build #139): login wall / CAPTCHA / paywall.
+    if (script.contains("kind: 'blocks'")) {
+      return jsonEncode({
+        'kind': 'blocks',
+        'loginWall': hasPasswordField,
+        'captcha': hasCaptchaFrame || hasCaptchaText,
+        'paywall': hasPaywallText,
+      });
+    }
     // Snapshot: canned element list, refs in list order.
     if (script.contains("kind: 'snapshot'")) {
       return jsonEncode({
@@ -992,6 +1010,124 @@ void main() {
     test('no controller returns null', () async {
       BrowserDriver.instance.resetForTest();
       expect(await BrowserDriver.instance.readPageText(), isNull);
+    });
+  });
+
+  group('BrowserDriver stored allowlist (build #139)', () {
+    test('setAllowedHosts replaces the enforced list', () {
+      BrowserDriver.instance.setAllowedHosts({'search.brave.com'});
+      expect(
+        BrowserDriver.isAllowedHost('search.brave.com'),
+        isTrue,
+      );
+      expect(BrowserDriver.isAllowedHost('app.artistly.ai'), isFalse);
+      expect(BrowserDriver.isAllowedHost('app.videoexpress.ai'), isFalse);
+    });
+
+    test('a replaced list refuses the old hosts before anything loads',
+        () async {
+      BrowserDriver.instance.setAllowedHosts({'search.brave.com'});
+      final result = await BrowserDriver.instance
+          .navigateTo('https://app.artistly.ai/');
+      expect(result.ok, isFalse);
+      expect(result.message, contains('app.artistly.ai'));
+      expect(platform.lastController.loadedUrls, isEmpty);
+    });
+
+    test('a host on the replaced list loads', () async {
+      BrowserDriver.instance.setAllowedHosts({'search.brave.com'});
+      platform.lastController.currentUrlValue =
+          'https://search.brave.com/search?q=shoes';
+      final result = await BrowserDriver.instance
+          .navigateTo('https://search.brave.com/search?q=shoes');
+      expect(result.ok, isTrue);
+      expect(
+        platform.lastController.loadedUrls,
+        [Uri.parse('https://search.brave.com/search?q=shoes')],
+      );
+    });
+
+    test('a redirect off the replaced list names the landed host',
+        () async {
+      BrowserDriver.instance.setAllowedHosts({'search.brave.com'});
+      platform.lastController.currentUrlValue =
+          'https://evil.example/steal';
+      final result = await BrowserDriver.instance
+          .navigateTo('https://search.brave.com/');
+      expect(result.ok, isFalse);
+      expect(result.message, contains('evil.example'));
+    });
+
+    test('entries are lowercased', () {
+      BrowserDriver.instance.setAllowedHosts({'App.Artistly.AI'});
+      expect(BrowserDriver.isAllowedHost('app.artistly.ai'), isTrue);
+    });
+
+    test('an empty set falls back to the defaults, never empty', () {
+      BrowserDriver.instance.setAllowedHosts({});
+      expect(BrowserDriver.isAllowedHost('app.artistly.ai'), isTrue);
+      expect(
+        BrowserDriver.isAllowedHost('search.brave.com'),
+        isTrue,
+      );
+    });
+
+    test('resetAllowedHosts restores the defaults', () {
+      BrowserDriver.instance.setAllowedHosts({'example.com'});
+      BrowserDriver.instance.resetAllowedHosts();
+      expect(BrowserDriver.isAllowedHost('app.artistly.ai'), isTrue);
+      expect(BrowserDriver.isAllowedHost('example.com'), isFalse);
+    });
+  });
+
+  group('BrowserDriver.checkPageBlocks (build #139)', () {
+    test('a clean page reports no block', () async {
+      final result = await BrowserDriver.instance.checkPageBlocks();
+      expect(result.block, BrowserPageBlock.none);
+      expect(result.isBlocked, isFalse);
+      expect(result.message, isEmpty);
+    });
+
+    test('a password field is a login wall', () async {
+      agentPage.hasPasswordField = true;
+      final result = await BrowserDriver.instance.checkPageBlocks();
+      expect(result.block, BrowserPageBlock.loginWall);
+      expect(result.isBlocked, isTrue);
+      expect(result.message, contains('sign-in'));
+    });
+
+    test('a captcha frame is a captcha block', () async {
+      agentPage.hasCaptchaFrame = true;
+      final result = await BrowserDriver.instance.checkPageBlocks();
+      expect(result.block, BrowserPageBlock.captcha);
+      expect(result.message, contains('verify you are human'));
+    });
+
+    test('captcha text on the page is a captcha block', () async {
+      agentPage.hasCaptchaText = true;
+      final result = await BrowserDriver.instance.checkPageBlocks();
+      expect(result.block, BrowserPageBlock.captcha);
+    });
+
+    test('paywall text is a paywall block', () async {
+      agentPage.hasPaywallText = true;
+      final result = await BrowserDriver.instance.checkPageBlocks();
+      expect(result.block, BrowserPageBlock.paywall);
+      expect(result.message, contains('paywall'));
+    });
+
+    test('a login wall wins when several blocks show at once', () async {
+      agentPage.hasPasswordField = true;
+      agentPage.hasCaptchaFrame = true;
+      agentPage.hasPaywallText = true;
+      final result = await BrowserDriver.instance.checkPageBlocks();
+      expect(result.block, BrowserPageBlock.loginWall);
+    });
+
+    test('no controller reports no block', () async {
+      BrowserDriver.instance.resetForTest();
+      final result = await BrowserDriver.instance.checkPageBlocks();
+      expect(result.block, BrowserPageBlock.none);
     });
   });
 }

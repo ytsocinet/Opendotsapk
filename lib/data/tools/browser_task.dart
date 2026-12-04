@@ -9,12 +9,22 @@
 /// message (the snapshot passes through whole, never ellipsized), and
 /// the plain-language closing the run ends with.
 ///
+/// Build #139 (Piece D, plan §5) adds the guardrail rules the loop
+/// enforces: the task-level Ask (one approval per task, skipped when
+/// the first tool is Allow), the mutating-click gate (a fresh Ask
+/// before a click on a snapshot-marked mutating element), and the
+/// hard-stop end reasons (declined task, login wall, CAPTCHA, paywall).
+///
 /// Kept dependency-free apart from [ToolResult] and [TextUtils] so the
 /// tests stay fast and do not need a database, a model, or a browser.
+/// ([BrowserSnapshot] is the driver's plain data class — importing it
+/// pulls no WebView into the tests.)
 library;
 
 import '../../core/utils/text_utils.dart';
+import '../../data/services/browser_driver.dart';
 import '../../domain/models/tool_result.dart';
+import 'tool_permission_store.dart';
 
 /// Maximum browser-task steps in one run (plan §4, §6).
 ///
@@ -40,6 +50,40 @@ const Set<String> browserTaskTools = {
 /// Whether [tool] is a browser-task tool that keeps the loop going.
 bool isBrowserTaskTool(String tool) => browserTaskTools.contains(tool);
 
+/// Whether the task-level Ask is needed for this task (build #139,
+/// Piece D, plan §4).
+///
+/// One approval per task, shown when the loop starts — unless the
+/// first tool's stored permission is Allow, in which case the Ask is
+/// skipped entirely (Allow skips it, Ask keeps it, Block refuses as
+/// today — the loop's runner still refuses a Blocked tool per step).
+bool needsBrowserTaskAsk(ToolPermission firstToolPermission) =>
+    firstToolPermission != ToolPermission.allow;
+
+/// Whether this step is a mutating click that needs a FRESH Ask before
+/// it runs (build #139, Piece D, plan §4/§5).
+///
+/// Only `browser_click` can be mutating, and only when the ref points
+/// at an element the latest snapshot marked mutating (its label matches
+/// `mutatingLabelPatterns` — submit / buy / pay / post / send /
+/// checkout, e.g. "Buy now — \$24.99"). The snapshot is the one the
+/// model just saw, so the gate judges the same label the model did.
+/// An unknown ref (no snapshot yet, or the element is gone) is NOT
+/// mutating here: it runs under the task-level approval, and the loop
+/// notes that limitation in the trail instead of guessing.
+bool isMutatingBrowserClick({
+  required String tool,
+  required Map<String, dynamic> params,
+  required BrowserSnapshot? snapshot,
+}) {
+  if (tool != 'browser_click') return false;
+  if (snapshot == null) return false;
+  final ref = params['ref'];
+  if (ref is! num) return false;
+  final element = snapshot.elementByRef(ref.toInt());
+  return element?.mutating ?? false;
+}
+
 /// Why a browser-task run ended without the model answering in plain text.
 enum BrowserTaskEndReason {
   /// Hit [browserTaskMaxSteps] steps.
@@ -62,6 +106,18 @@ enum BrowserTaskEndReason {
 
   /// The next step may not run on a cloud turn at all.
   notAllowed,
+
+  /// Aaron declined the task-level Ask — nothing was opened.
+  taskDeclined,
+
+  /// The page asked for a sign-in (a password field is showing).
+  loginWall,
+
+  /// The page showed a CAPTCHA / "verify you are human" challenge.
+  captcha,
+
+  /// The page hit a paywall.
+  paywall,
 }
 
 /// The identity of one loop action, for stuck detection.
@@ -268,5 +324,23 @@ String composeBrowserTaskClosing({
     case BrowserTaskEndReason.notAllowed:
       return 'I stopped — the next step is not allowed on a cloud '
           'turn.$where';
+    case BrowserTaskEndReason.taskDeclined:
+      return 'You said no — nothing was opened.';
+    case BrowserTaskEndReason.loginWall:
+      final what = detail == null || detail.isEmpty ? '' : ' $detail';
+      return 'I stopped — the page asked for a sign-in, and I never '
+          'type passwords or sign in for you.$what Sign in yourself in '
+          'the Browser tab first, then ask again.$where';
+    case BrowserTaskEndReason.captcha:
+      final what = detail == null || detail.isEmpty ? '' : ' $detail';
+      return 'I stopped — the page showed a "verify you are human" '
+          'check, which I don\'t solve.$what You\'ll need to get past '
+          'it yourself in the Browser tab, then ask again.$where';
+    case BrowserTaskEndReason.paywall:
+      final what = detail == null || detail.isEmpty ? '' : ' $detail';
+      return 'I stopped — the page hit a paywall.$what Here\'s what the '
+          'page showed, and what you\'d need to do yourself: subscribe '
+          'or sign in on the site in the Browser tab, then ask '
+          'again.$where';
   }
 }

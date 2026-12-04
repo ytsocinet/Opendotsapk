@@ -15,6 +15,7 @@ import '../../core/theme/app_theme.dart';
 import '../../core/theme/motion.dart';
 import '../../core/utils/log.dart';
 import '../../data/database/database_helper.dart';
+import '../../data/services/browser_sites.dart';
 import '../../data/services/connected_apps_store.dart';
 import '../../data/services/model_preflight.dart';
 import '../../data/services/secure_store.dart';
@@ -22,6 +23,7 @@ import '../../domain/models/cloud_provider.dart';
 import '../providers/providers.dart';
 import '../widgets/screen_section_card.dart';
 import 'auto_reply_screen.dart';
+import 'browser_sites_screen.dart';
 import 'cloud_screen.dart';
 import 'diagnostics_screen.dart';
 import 'models_screen.dart';
@@ -73,6 +75,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
     final permissions = ref.watch(toolPermissionsProvider);
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    // Build #139 (Piece D): how many sites the browser allowlist holds,
+    // for the Browser sites tile subtitle.
+    final browserSitesCount = parseBrowserAllowedSites(
+      ref.watch(settingsProvider)[browserAllowedSitesSettingKey],
+    ).length;
 
     return Scaffold(
       appBar: AppBar(
@@ -259,6 +266,34 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
                   onTap: () => Navigator.of(context).push(
                     AppPageRoute(
                       builder: (_) => const AutoReplyScreen(),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 24),
+
+            FadeSlideIn(
+              delay: const Duration(milliseconds: 174),
+              child: ScreenSection(
+                title: 'Browser sites',
+                subtitle:
+                    'Sites Cypher may drive in the in-app browser. Off-list sites are refused before anything loads.',
+                padding: EdgeInsets.zero,
+                child: ListTile(
+                  leading: const ScreenRowIcon(
+                    icon: Icons.language_outlined,
+                  ),
+                  title: const Text('Browser sites'),
+                  subtitle: Text(
+                    'Cypher can drive '
+                    '$browserSitesCount site'
+                    '${browserSitesCount == 1 ? '' : 's'}.',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.of(context).push(
+                    AppPageRoute(
+                      builder: (_) => const BrowserSitesScreen(),
                     ),
                   ),
                 ),

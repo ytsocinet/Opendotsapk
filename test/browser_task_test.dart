@@ -5,7 +5,9 @@
 /// so these tests pin the pure logic it is built from: the step cap,
 /// stuck detection, the trail, snapshot pass-through in the follow-up,
 /// and the plain-language closings.
+import 'package:clawzilla/data/services/browser_driver.dart';
 import 'package:clawzilla/data/tools/browser_task.dart';
+import 'package:clawzilla/data/tools/tool_permission_store.dart';
 import 'package:clawzilla/domain/models/tool_result.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -371,6 +373,181 @@ void main() {
       );
       expect(closing, contains('stopped after 10 steps'));
       expect(closing, isNot(contains('Last step')));
+    });
+  });
+
+  group('task-level Ask (build #139, Piece D)', () {
+    test('Allow on the first tool skips the task Ask', () {
+      expect(needsBrowserTaskAsk(ToolPermission.allow), isFalse);
+    });
+
+    test('Ask on the first tool keeps the task Ask', () {
+      expect(needsBrowserTaskAsk(ToolPermission.ask), isTrue);
+    });
+
+    test('Block on the first tool keeps the task Ask (and refuses '
+        'per step as today)', () {
+      expect(needsBrowserTaskAsk(ToolPermission.block), isTrue);
+    });
+  });
+
+  group('mutating click gate (build #139, Piece D)', () {
+    const snapshot = BrowserSnapshot(
+      title: 'Fake Store',
+      url: 'https://app.artistly.ai/shop',
+      elements: [
+        BrowserSnapshotElement(
+          ref: 4,
+          kind: 'button',
+          label: 'Sign in',
+        ),
+        BrowserSnapshotElement(
+          ref: 5,
+          kind: 'button',
+          label: 'Buy now — \$24.99',
+          mutating: true,
+        ),
+        BrowserSnapshotElement(
+          ref: 6,
+          kind: 'link',
+          label: 'About us',
+        ),
+      ],
+      dropped: 0,
+    );
+
+    test('a click on a mutating element needs a fresh Ask', () {
+      expect(
+        isMutatingBrowserClick(
+          tool: 'browser_click',
+          params: {'ref': 5},
+          snapshot: snapshot,
+        ),
+        isTrue,
+      );
+    });
+
+    test('a click on a plain element does not', () {
+      for (final ref in [4, 6]) {
+        expect(
+          isMutatingBrowserClick(
+            tool: 'browser_click',
+            params: {'ref': ref},
+            snapshot: snapshot,
+          ),
+          isFalse,
+          reason: 'ref $ref',
+        );
+      }
+    });
+
+    test('a ref that decodes as a double still matches', () {
+      expect(
+        isMutatingBrowserClick(
+          tool: 'browser_click',
+          params: {'ref': 5.0},
+          snapshot: snapshot,
+        ),
+        isTrue,
+      );
+    });
+
+    test('only browser_click can be mutating', () {
+      expect(
+        isMutatingBrowserClick(
+          tool: 'browser_fill',
+          params: {'ref': 5},
+          snapshot: snapshot,
+        ),
+        isFalse,
+      );
+      expect(
+        isMutatingBrowserClick(
+          tool: 'browser_navigate',
+          params: {'url': 'https://example.com/'},
+          snapshot: snapshot,
+        ),
+        isFalse,
+      );
+    });
+
+    test('an unknown ref is not mutating — it runs under the task '
+        'approval instead of guessing', () {
+      expect(
+        isMutatingBrowserClick(
+          tool: 'browser_click',
+          params: {'ref': 99},
+          snapshot: snapshot,
+        ),
+        isFalse,
+      );
+      expect(
+        isMutatingBrowserClick(
+          tool: 'browser_click',
+          params: {'ref': 5},
+          snapshot: null,
+        ),
+        isFalse,
+      );
+    });
+  });
+
+  group('Piece D closings', () {
+    const trail = [
+      'Step 2/10: opened https://example.com/ → Example — example.com',
+    ];
+
+    test('a declined task says nothing was opened', () {
+      final closing = composeBrowserTaskClosing(
+        reason: BrowserTaskEndReason.taskDeclined,
+        trail: [],
+      );
+      expect(closing, 'You said no — nothing was opened.');
+    });
+
+    test('a login wall says passwords are never typed', () {
+      final closing = composeBrowserTaskClosing(
+        reason: BrowserTaskEndReason.loginWall,
+        trail: trail,
+        detail: 'The page at https://example.com/ showed a sign-in '
+            'form (a password field is showing).',
+      );
+      expect(closing, contains('asked for a sign-in'));
+      expect(closing, contains('never type passwords'));
+      expect(closing, contains('sign-in form'));
+      expect(closing, contains('Sign in yourself'));
+    });
+
+    test('a captcha stop says it is not solved', () {
+      final closing = composeBrowserTaskClosing(
+        reason: BrowserTaskEndReason.captcha,
+        trail: trail,
+        detail: 'The page at https://example.com/ showed a "verify you '
+            'are human" check.',
+      );
+      expect(closing, contains('verify you are human'));
+      expect(closing, contains("don't solve"));
+    });
+
+    test('a paywall stop says what to do himself', () {
+      final closing = composeBrowserTaskClosing(
+        reason: BrowserTaskEndReason.paywall,
+        trail: trail,
+        detail: 'The page at https://example.com/ showed a paywall (it '
+            'asked for a subscription to keep reading).',
+      );
+      expect(closing, contains('paywall'));
+      expect(closing, contains('subscribe'));
+      expect(closing, contains('what you\'d need to do yourself'));
+    });
+
+    test('a block closing still reads plainly with no detail', () {
+      final closing = composeBrowserTaskClosing(
+        reason: BrowserTaskEndReason.loginWall,
+        trail: [],
+      );
+      expect(closing, contains('asked for a sign-in'));
+      expect(closing, contains('never type passwords'));
     });
   });
 }

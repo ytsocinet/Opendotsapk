@@ -9,8 +9,9 @@
 /// (navigate, run JS, read results back).
 ///
 /// Guardrails, all enforced here or in the registry — never in the model:
-/// * Only Artistly and VideoExpress, by host allowlist. Anything else is
-///   refused before anything loads.
+/// * Only hosts on Aaron's stored allowlist (`browser_allowed_sites`,
+///   build #139 Piece D — Artistly, VideoExpress, and Brave Search by
+///   default). Anything else is refused before anything loads.
 /// * Acts inside Aaron's already-signed-in session. The driver never sees,
 ///   stores, types, or reads a username, password, or session cookie. If
 ///   the page is a login wall, the recipe stops and tells Aaron to sign
@@ -44,6 +45,44 @@ import 'package:flutter/foundation.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../core/utils/log.dart';
+import 'browser_sites.dart';
+
+/// What a page-block check found on the current page (build #139,
+/// Piece D, plan §5).
+///
+/// A login wall, a CAPTCHA / "verify you are human" interstitial, or a
+/// paywall is a HARD STOP, not a puzzle to solve: the loop ends the
+/// run with a plain-language closing, and Cypher never clicks through
+/// or bypasses one.
+enum BrowserPageBlock {
+  /// No block on the page.
+  none,
+
+  /// A password field is showing — Aaron is signed out here.
+  loginWall,
+
+  /// A CAPTCHA challenge or "verify you are human" interstitial.
+  captcha,
+
+  /// A paywall ("subscribe to continue", "you've reached your limit").
+  paywall,
+}
+
+/// The outcome of one [BrowserDriver.checkPageBlocks] call.
+class BrowserPageBlockResult {
+  const BrowserPageBlockResult({
+    required this.block,
+    required this.message,
+  });
+
+  final BrowserPageBlock block;
+
+  /// Plain-language description of what the page showed, for the
+  /// loop's closing. Empty when [block] is [BrowserPageBlock.none].
+  final String message;
+
+  bool get isBlocked => block != BrowserPageBlock.none;
+}
 
 /// What a generation attempt ended as.
 enum BrowserGenerationStatus {
@@ -327,13 +366,48 @@ class BrowserDriver {
 
   /// Hosts Cypher may ever drive. Anything else is refused at execution
   /// time, even if the model asks for it.
-  static const Set<String> allowedHosts = {
-    'app.artistly.ai',
-    'app.videoexpress.ai',
-  };
+  ///
+  /// Build #139 (Piece D): this const is now the DEFAULTS source only.
+  /// The enforced list is the instance set [_allowedHosts], synced from
+  /// the stored `browser_allowed_sites` setting — see [setAllowedHosts].
+  /// The static [isAllowedHost] still answers against the live list
+  /// (via the singleton), so existing callers and tests keep their
+  /// shape; the driver's own checks go through [isHostAllowed].
+  static const Set<String> allowedHosts = browserAllowedSitesDefaults;
 
+  /// Whether [host] is on the live allowlist (the stored setting, or
+  /// the defaults when nothing is stored yet).
   static bool isAllowedHost(String host) =>
-      allowedHosts.contains(host.toLowerCase());
+      _instance.isHostAllowed(host);
+
+  /// The enforced allowlist. Starts at the defaults; the chat screen
+  /// syncs it from settings before a browser task (and before the
+  /// single-round `generate_on_site` path), and the Browser sites
+  /// screen syncs it after every add/remove.
+  Set<String> _allowedHosts = Set.of(browserAllowedSitesDefaults);
+
+  /// Replaces the enforced allowlist. Entries are lowercased and
+  /// trimmed; empties drop out. An empty set after cleaning falls back
+  /// to the defaults — the list is never empty, or every navigation
+  /// would refuse.
+  void setAllowedHosts(Set<String> hosts) {
+    final cleaned = <String>{
+      for (final host in hosts)
+        if (host.trim().isNotEmpty) host.trim().toLowerCase(),
+    };
+    _allowedHosts =
+        cleaned.isEmpty ? Set.of(browserAllowedSitesDefaults) : cleaned;
+  }
+
+  /// Restores the defaults (used after a settings reset, and by tests).
+  void resetAllowedHosts() {
+    _allowedHosts = Set.of(browserAllowedSitesDefaults);
+  }
+
+  /// The instance-side allowlist check used by the driver's own
+  /// navigation and redirect guards.
+  bool isHostAllowed(String host) =>
+      _allowedHosts.contains(host.toLowerCase());
 
   /// Button labels that look like a state-changing action. A snapshot
   /// marks such elements so the loop (Piece C) can ask Aaron before
@@ -386,6 +460,7 @@ class BrowserDriver {
     _controller = null;
     _lastSnapshot = null;
     lastChannelMessage = null;
+    resetAllowedHosts();
   }
 
   void registerController(WebViewController controller) {
@@ -556,7 +631,7 @@ class BrowserDriver {
     // clicked.
     final url = await currentUrl();
     final host = Uri.tryParse(url ?? '')?.host ?? '';
-    if (!isAllowedHost(host)) {
+    if (!isHostAllowed(host)) {
       return BrowserGenerationResult(
         status: BrowserGenerationStatus.failed,
         message:
@@ -764,12 +839,13 @@ class BrowserDriver {
       );
     }
     final host = uri.host.toLowerCase();
-    if (host.isEmpty || !isAllowedHost(host)) {
+    if (host.isEmpty || !isHostAllowed(host)) {
       return BrowserNavigateResult(
         ok: false,
         message:
             '"$host" is not on the list of sites Cypher may drive yet — '
-            'nothing was opened.',
+            'nothing was opened. Add it in Settings → Browser sites '
+            'to let Cypher drive it.',
       );
     }
 
@@ -794,12 +870,12 @@ class BrowserDriver {
     }
     final url = await currentUrl();
     final landedHost = Uri.tryParse(url ?? '')?.host ?? '';
-    if (!isAllowedHost(landedHost)) {
+    if (!isHostAllowed(landedHost)) {
       return BrowserNavigateResult(
         ok: false,
         message:
-            'The browser landed on "$url" instead of staying on an '
-            'allowed site — nothing was opened.',
+            'The browser tried to reach "$landedHost" ("$url") instead '
+            'of staying on an allowed site — nothing was opened.',
       );
     }
     return BrowserNavigateResult(
@@ -1052,6 +1128,60 @@ class BrowserDriver {
       return '$text\n[Text cut off after $maxChars characters.]';
     }
     return text;
+  }
+
+  /// Checks the current page for a hard stop (build #139, Piece D,
+  /// plan §5): a login wall, a CAPTCHA / "verify you are human"
+  /// interstitial, or a paywall.
+  ///
+  /// The loop calls this after each post-step snapshot; any block ends
+  /// the run with a plain-language closing. A page that cannot be read
+  /// reports [BrowserPageBlock.none] — an unreadable page is not
+  /// evidence of a wall, and the snapshot failure already covers it.
+  /// Never clicks through or bypasses what it finds.
+  Future<BrowserPageBlockResult> checkPageBlocks() async {
+    if (_controller == null) {
+      return const BrowserPageBlockResult(
+        block: BrowserPageBlock.none,
+        message: '',
+      );
+    }
+    final decoded = await evalJson(_pageBlocksJs);
+    if (decoded == null || decoded['kind'] != 'blocks') {
+      return const BrowserPageBlockResult(
+        block: BrowserPageBlock.none,
+        message: '',
+      );
+    }
+    final url = await currentUrl() ?? '';
+    if (decoded['loginWall'] == true) {
+      return BrowserPageBlockResult(
+        block: BrowserPageBlock.loginWall,
+        message:
+            'The page${url.isEmpty ? '' : ' at $url'} showed a sign-in '
+            'form (a password field is showing).',
+      );
+    }
+    if (decoded['captcha'] == true) {
+      return BrowserPageBlockResult(
+        block: BrowserPageBlock.captcha,
+        message:
+            'The page${url.isEmpty ? '' : ' at $url'} showed a '
+            '"verify you are human" check.',
+      );
+    }
+    if (decoded['paywall'] == true) {
+      return BrowserPageBlockResult(
+        block: BrowserPageBlock.paywall,
+        message:
+            'The page${url.isEmpty ? '' : ' at $url'} showed a paywall '
+            '(it asked for a subscription to keep reading).',
+      );
+    }
+    return const BrowserPageBlockResult(
+      block: BrowserPageBlock.none,
+      message: '',
+    );
   }
 
   // ---------------------------------------------------------------- JS
@@ -1337,6 +1467,32 @@ class BrowserDriver {
 })($dir, $amt)
 ''';
   }
+
+  /// UNVERIFIED: whether the current page is a hard stop (build #139,
+  /// Piece D, plan §5) — a login wall (a password field is showing),
+  /// a CAPTCHA challenge (a captcha iframe/script, or visible
+  /// "verify you are human" / "I'm not a robot" text), or a paywall
+  /// (visible "subscribe to continue" / "you've reached your limit"
+  /// text). The pattern lists are short and literal on purpose: a
+  /// broad match would stop honest runs on pages that merely mention
+  /// subscriptions. Like the other agent scripts, this carries the
+  /// `clawzilla-agent` marker so tests can tell it apart.
+  static const String _pageBlocksJs = '''
+// clawzilla-agent blocks
+(() => {
+  const text = (document.body ? document.body.innerText : '').toLowerCase();
+  const loginWall = !!document.querySelector('input[type="password"]');
+  let captcha = false;
+  const framed = Array.from(document.querySelectorAll('iframe, script'));
+  for (const el of framed) {
+    const src = (el.src || '').toLowerCase();
+    if (/captcha|recaptcha|hcaptcha/.test(src)) { captcha = true; break; }
+  }
+  if (!captcha && /verify you are human|i\u0027m not a robot|i am not a robot/.test(text)) captcha = true;
+  const paywall = /subscribe to continue|sign up to continue reading|you\u0027ve reached your limit|paywall/.test(text);
+  return JSON.stringify({kind: 'blocks', loginWall: loginWall, captcha: captcha, paywall: paywall});
+})()
+''';
 
   /// UNVERIFIED: the page's visible text — headings, paragraphs, and
   /// list items, no markup — capped at [maxChars] with a flag when

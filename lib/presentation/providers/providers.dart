@@ -888,6 +888,14 @@ class SettingsNotifier extends StateNotifier<Map<String, dynamic>> {
     // package names Cypher may open or share to. Empty means none.
     'connected_apps': '[]',
 
+    // Browser sites (build #139, Piece D, plan §5): a JSON list of
+    // hosts Cypher may drive in the in-app browser. Stored as a JSON
+    // string, mirroring `connected_apps` — a List value would be
+    // memory-only (see `updateSetting` below) and silently lost.
+    // Defaults are Artistly, VideoExpress, and Brave Search.
+    'browser_allowed_sites':
+        '["app.artistly.ai", "app.videoexpress.ai", "search.brave.com"]',
+
     // Auto-reply (build #123, Piece A): template replies to opted-in
     // contacts when a text arrives. Master toggle, off by default — no
     // rule and no master means no reply, ever. The cooldown is one reply
@@ -1007,6 +1015,10 @@ class SettingsNotifier extends StateNotifier<Map<String, dynamic>> {
       'models_folder',
       'projects_folder',
       'connected_apps',
+      // Build #139: the browser allowlist is a string key — it must be
+      // in this load list or a saved list resets to the defaults on the
+      // next launch (the build #85/#86 theme_color lesson).
+      'browser_allowed_sites',
       'tts_voice',
       'time_format',
       'theme_mode',

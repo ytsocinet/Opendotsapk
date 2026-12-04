@@ -28,6 +28,7 @@ import '../../core/utils/turn_builder.dart';
 import '../../core/utils/system_prompt.dart';
 import '../../data/services/assistant_launch.dart';
 import '../../data/services/browser_driver.dart';
+import '../../data/services/browser_sites.dart';
 import '../../data/services/document_service.dart';
 import '../../data/services/gpu_service.dart';
 import '../../data/services/cloud_service.dart';
@@ -1504,6 +1505,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       // Allow runs.
       final call = parseToolCall(_currentResponse);
       if (call != null && !_stopRequested) {
+        // Build #139 (Piece D): sync the stored allowlist before any
+        // browser tool runs — this covers the single-round
+        // `generate_on_site` path below; the loop syncs again itself
+        // before step 1.
+        _syncBrowserAllowedHosts();
         // Build #138 (Piece C): a browser tool starts the bounded
         // browser-task loop instead of the single round below — the loop
         // owns the first step too, including its Ask gate.
@@ -1692,6 +1698,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   /// the final answer left in [_currentResponse] goes through
   /// [_finishAssistantMessage]. The local path keeps its single tool
   /// round; this loop is cloud-only.
+  ///
+  /// Build #139 (Piece D, plan §5) adds the guardrails INSIDE the loop
+  /// without restructuring it: one task-level Ask when the loop starts
+  /// (skipped when the first tool is Allow), a fresh Ask before any
+  /// mutating click, and hard stops for a login wall, CAPTCHA, or
+  /// paywall — checked after each snapshot, before stuck detection, so
+  /// a wall is reported as a wall, not as "stuck".
   Future<void> _runBrowserTask({
     required CloudService cloud,
     required CloudProvider provider,
@@ -1707,12 +1720,151 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     var consecutiveFailures = 0;
     BrowserTaskEndReason? endReason;
     String? streamError;
+    String? blockDetail;
+    // The latest snapshot, kept across steps so the mutating-click
+    // gate judges the snapshot the model just saw.
+    BrowserSnapshot? latestSnapshot;
+    // Set by the step runner when a click had no snapshot to judge
+    // against; the trail line says so.
+    String? stepNote;
 
     var tool = firstCall.tool;
     var params = firstCall.params;
 
+    // Sync the stored allowlist before step 1 (the single-round path
+    // already synced in _sendViaCloud; the loop syncs again here).
+    _syncBrowserAllowedHosts();
+
+    // Whether the task-level Ask approved this run. Allow on the first
+    // tool skips the dialog; anything else asks once, up front.
+    var taskApproved = true;
+
+    /// Runs one loop step through the Piece D gates.
+    ///
+    /// Block refuses as today (via [_runGatedCloudTool], which also
+    /// audit-logs the refusal); a click on a snapshot-marked mutating
+    /// element gets a fresh Ask — the same [_confirmToolCall] dialog,
+    /// unchanged, naming the action and the price when the label
+    /// carries one; anything else runs under the task-level approval;
+    /// without it, the per-tool gate decides. Every outcome is
+    /// audit-logged with the result truncated, like the single-round
+    /// path. [_runGatedCloudTool] itself is untouched — this runner
+    /// only decides which gate applies, then runs it.
+    Future<ToolResult?> runLoopBrowserTool(
+      String stepTool,
+      Map<String, dynamic> stepParams,
+    ) async {
+      final permission = ref
+          .read(toolPermissionsProvider.notifier)
+          .getPermission(stepTool);
+      final gate = ToolRegistry.decideCloudCall(stepTool, permission);
+      if (gate == CloudToolDecision.notAllowed) return null;
+      if (gate == CloudToolDecision.refuseBlocked) {
+        return _runGatedCloudTool(
+          tool: stepTool,
+          params: stepParams,
+          maxResultChars: 2000,
+        );
+      }
+
+      Future<ToolResult> runAndLog() async {
+        final executed = await ref.read(toolRegistryProvider).executeTool(
+              toolName: stepTool,
+              params: stepParams,
+            );
+        unawaited(
+          ToolRegistry.logToolCall(
+            toolName: stepTool,
+            params: stepParams,
+            result: executed,
+            permissionLevel: permission.wire,
+            maxResultChars: 2000,
+          ),
+        );
+        return executed;
+      }
+
+      // Mutating click: a fresh Ask before anything happens. The
+      // label is shown verbatim, so a price in it ("Buy now —
+      // $24.99") is what Aaron sees. The run waits for his tap and
+      // never completes a checkout while he is not watching.
+      if (isMutatingBrowserClick(
+        tool: stepTool,
+        params: stepParams,
+        snapshot: latestSnapshot,
+      )) {
+        final refValue = stepParams['ref'] as num;
+        final label = latestSnapshot
+                ?.elementByRef(refValue.toInt())
+                ?.label ??
+            '';
+        final approved = await _confirmToolCall(
+          stepTool,
+          stepParams,
+          note: 'This would click "$label". Buying, paying, posting, '
+              'or sending always asks again — nothing is completed '
+              'while you are not watching.',
+        );
+        if (!approved) {
+          final declined = ToolResult.failed(
+            'You declined to run "$stepTool".',
+          );
+          unawaited(
+            ToolRegistry.logToolCall(
+              toolName: stepTool,
+              params: stepParams,
+              result: declined,
+              permissionLevel: permission.wire,
+              maxResultChars: 2000,
+            ),
+          );
+          return declined;
+        }
+        return runAndLog();
+      }
+
+      // Unknown ref: no snapshot to judge against, so the click runs
+      // under the task-level approval — and the trail says so, rather
+      // than guessing whether it was mutating.
+      if (stepTool == 'browser_click') {
+        final refValue = stepParams['ref'];
+        final known = refValue is num &&
+            latestSnapshot?.elementByRef(refValue.toInt()) != null;
+        if (!known) {
+          stepNote = 'no snapshot to check whether this click '
+              'was mutating';
+        }
+      }
+
+      if (taskApproved) return runAndLog();
+      return _runGatedCloudTool(
+        tool: stepTool,
+        params: stepParams,
+        maxResultChars: 2000,
+      );
+    }
+
     try {
-      for (var step = 1; step <= browserTaskMaxSteps; step++) {
+      // One task-level Ask when the loop starts. Decline ends the
+      // task before anything loads.
+      final firstPermission = ref
+          .read(toolPermissionsProvider.notifier)
+          .getPermission(firstCall.tool);
+      if (needsBrowserTaskAsk(firstPermission)) {
+        taskApproved = await _confirmBrowserTask(
+          startingUrl: firstCall.tool == 'browser_navigate'
+              ? firstCall.params['url']?.toString()
+              : null,
+          job: userMessage.content,
+        );
+        if (!taskApproved) {
+          endReason = BrowserTaskEndReason.taskDeclined;
+        }
+      }
+
+      for (var step = 1;
+          step <= browserTaskMaxSteps && taskApproved;
+          step++) {
         if (_stopRequested || !mounted) {
           endReason = BrowserTaskEndReason.stopped;
           break;
@@ -1726,15 +1878,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           setState(() => _currentResponse = formatBrowserTrail(trail));
         }
 
-        // Gate (Ask dialog when Ask) → execute → audit-log with the
-        // result truncated, so a full snapshot does not flood the log.
+        // Gate (Piece D runner: task approval, mutating-click Ask,
+        // Block refusal) → execute → audit-log with the result
+        // truncated, so a full snapshot does not flood the log.
+        stepNote = null;
         ToolResult? result;
         try {
-          result = await _runGatedCloudTool(
-            tool: tool,
-            params: params,
-            maxResultChars: 2000,
-          );
+          result = await runLoopBrowserTool(tool, params);
         } catch (e) {
           result = ToolResult.failed('Could not run "$tool": $e');
         }
@@ -1755,6 +1905,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         } catch (_) {
           snapshot = null;
         }
+        if (snapshot != null) latestSnapshot = snapshot;
 
         final actionKey = browserActionKey(tool, params);
         final fingerprint = snapshot?.fingerprint;
@@ -1769,11 +1920,27 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
             step: step,
             totalSteps: browserTaskMaxSteps,
             action: action,
-            outcome: outcome,
+            outcome: stepNote == null ? outcome : '$outcome ($stepNote)',
           ),
         );
         if (mounted) {
           setState(() => _currentResponse = formatBrowserTrail(trail));
+        }
+
+        // Build #139 (Piece D): a login wall, CAPTCHA, or paywall is a
+        // hard stop — checked BEFORE stuck detection, so a wall is
+        // reported as a wall, not as "stuck". Never clicked through.
+        final block = await BrowserDriver.instance.checkPageBlocks();
+        if (block.isBlocked) {
+          blockDetail = block.message;
+          endReason = switch (block.block) {
+            BrowserPageBlock.loginWall => BrowserTaskEndReason.loginWall,
+            BrowserPageBlock.captcha => BrowserTaskEndReason.captcha,
+            BrowserPageBlock.paywall => BrowserTaskEndReason.paywall,
+            // Unreachable: isBlocked is false for none.
+            BrowserPageBlock.none => BrowserTaskEndReason.stopped,
+          };
+          break;
         }
 
         // Stuck detection (plan §4): the same action twice in a row
@@ -1879,7 +2046,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     final closing = composeBrowserTaskClosing(
       reason: endReason ?? BrowserTaskEndReason.stepCap,
       trail: trail,
-      detail: streamError,
+      detail: streamError ?? blockDetail,
     );
     _pendingTokens = '';
     _flushTimer?.cancel();
@@ -2441,6 +2608,64 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
             ToolPermission.block)
           name,
     };
+  }
+
+  /// Syncs the driver's enforced allowlist from the stored
+  /// `browser_allowed_sites` setting (build #139, Piece D).
+  ///
+  /// Called before a browser task starts (and before the single-round
+  /// `generate_on_site` path), so the driver enforces the list Aaron
+  /// sees in Settings → Browser sites — including Brave Search, which
+  /// the old const allowlist never had.
+  void _syncBrowserAllowedHosts() {
+    BrowserDriver.instance.setAllowedHosts(
+      parseBrowserAllowedSites(
+        ref.read(settingsProvider)[browserAllowedSitesSettingKey],
+      ),
+    );
+  }
+
+  /// Asks Aaron to approve one browser task before it starts (build
+  /// #139, Piece D, plan §4).
+  ///
+  /// One approval per task, in plain words: the starting site, the job
+  /// (his message, ellipsized), and what the approval covers. Decline
+  /// (or dismiss) ends the task before anything loads — silence is not
+  /// consent, same as [_confirmToolCall]. Skipped when the first
+  /// tool's stored permission is Allow (see [needsBrowserTaskAsk]).
+  Future<bool> _confirmBrowserTask({
+    required String? startingUrl,
+    required String job,
+  }) async {
+    final site = startingUrl == null || startingUrl.isEmpty
+        ? 'the page already open in the Browser tab'
+        : startingUrl;
+    final approved = await showDialog<bool>(
+      context: context,
+      barrierDismissible: true,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Let Cypher drive the browser for this task?'),
+        content: Text(
+          'Cypher wants to drive the browser for this task.\n\n'
+          'Starting site: $site\n'
+          'Job: ${TextUtils.ellipsize(job, 200)}\n\n'
+          'This covers looking, tapping, and typing on your allowed '
+          'sites for this task only. Buying, paying, posting, or '
+          'sending always asks again.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Yes, drive it'),
+          ),
+        ],
+      ),
+    );
+    return approved ?? false;
   }
 
   /// Asks Aaron to approve one tool call before it runs.
